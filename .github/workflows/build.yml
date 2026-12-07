@@ -24,6 +24,8 @@ jobs:
     # Native aarch64 runner: no qemu emulation needed.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 300
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -55,6 +57,12 @@ jobs:
           EOF
           echo "PMB=python3 $PWD/pmbootstrap/pmbootstrap.py -c $PWD/pmbootstrap.cfg -y --details-to-stdout" >> "$GITHUB_ENV"
 
+      - uses: actions/cache@v4
+        with:
+          path: work/cache_ccache_*
+          key: ccache-${{ hashFiles('linux-samsung-a7y18lte/**', 'mesa-a7y18lte/**') }}
+          restore-keys: ccache-
+
       - name: Verify checksums
         run: $PMB checksum --verify device-samsung-a7y18lte linux-samsung-a7y18lte
 
@@ -64,6 +72,10 @@ jobs:
       - name: Build Mesa fork
         if: startsWith(github.ref, 'refs/tags/') || inputs.mesa
         run: $PMB build --force mesa
+
+      - name: Make the compiler cache readable
+        if: always()
+        run: sudo chmod -R a+rwX work/cache_ccache_* || true
 
       - name: Collect packages
         run: |
