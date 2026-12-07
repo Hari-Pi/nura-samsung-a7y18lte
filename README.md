@@ -42,6 +42,10 @@ fork and attach all packages to a GitHub release.
 Only write the BOOT and USERDATA partitions. Do not touch EFS or other
 partitions; they hold data unique to your phone.
 
+## Roadmap
+
+See `ROADMAP.md`.
+
 ## Licenses
 
 Kernel patches and device tree: GPL-2.0-only. Mesa fork: as upstream Mesa.
