@@ -1,0 +1,178 @@
+From: a7y18lte port
+Subject: [PATCH] misc: s2mu005-muic: report cable plug and unplug
+
+---
+--- a/drivers/misc/s2mu005-muic-usb.c
++++ b/drivers/misc/s2mu005-muic-usb.c
+@@ -1,16 +1,154 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Minimal Samsung S2MU005 MUIC USB data-path switch.
++ * Minimal Samsung S2MU005 MUIC USB data-path switch and cable detection.
+  * Routes micro-USB D+/D- to the Exynos7885 USB PHY at probe so Nura stage-1
+  * initramfs can bring up USB gadget networking before any userspace runs.
++ * With an interrupt in the device tree it also reports cable plug and unplug
++ * through a "s2mu005-usb" power supply. The charger itself is not touched.
+  */
+ #include <linux/i2c.h>
++#include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
++#include <linux/power_supply.h>
+ 
++#define S2MU005_REG_CHGR_INT1M		0x01
++#define S2MU005_REG_FLED_INT1M		0x03
++#define S2MU005_REG_CHGR_INT1		0x00
++#define S2MU005_REG_FLED_INT1		0x02
++#define S2MU005_REG_MUIC_INT1		0x04
++#define S2MU005_REG_MUIC_INT2		0x05
++#define S2MU005_REG_MUIC_INT1M		0x06
++#define S2MU005_REG_MUIC_INT2M		0x07
++#define S2MU005_REG_MUIC_DEVAPPLE	0x51
+ #define S2MU005_REG_MUIC_CTRL1		0xb2
+ #define S2MU005_REG_MUIC_SW_CTRL	0xb5
+ 
++#define S2MU005_MUIC_VBUS_WAKEUP	BIT(1)
++#define S2MU005_MUIC_CTRL1_INT_MASK	BIT(0) /* masks the whole INT output */
++/* a set mask bit disables the source: leave attach/detach, VBUS on/off */
++#define S2MU005_MUIC_INT1M_VAL		((u8)~(BIT(0) | BIT(1)))
++#define S2MU005_MUIC_INT2M_VAL		((u8)~(BIT(0) | BIT(7)))
++
++struct s2mu005_muic {
++	struct i2c_client *client;
++	struct power_supply *psy;
++};
++
++/* Reading the interrupt registers clears them and releases the line. */
++static int s2mu005_muic_ack(struct i2c_client *client)
++{
++	static const u8 regs[] = {
++		S2MU005_REG_CHGR_INT1, S2MU005_REG_FLED_INT1,
++		S2MU005_REG_MUIC_INT1, S2MU005_REG_MUIC_INT2,
++	};
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		ret = i2c_smbus_read_byte_data(client, regs[i]);
++		if (ret < 0)
++			return ret;
++	}
++	return 0;
++}
++
++static irqreturn_t s2mu005_muic_irq(int irq, void *data)
++{
++	struct s2mu005_muic *muic = data;
++
++	if (s2mu005_muic_ack(muic->client))
++		return IRQ_NONE; /* lets the core shut off a stuck line */
++
++	power_supply_changed(muic->psy);
++	return IRQ_HANDLED;
++}
++
++static int s2mu005_usb_get_property(struct power_supply *psy,
++				    enum power_supply_property psp,
++				    union power_supply_propval *val)
++{
++	struct s2mu005_muic *muic = power_supply_get_drvdata(psy);
++	int ret;
++
++	if (psp != POWER_SUPPLY_PROP_ONLINE)
++		return -EINVAL;
++
++	ret = i2c_smbus_read_byte_data(muic->client, S2MU005_REG_MUIC_DEVAPPLE);
++	if (ret < 0)
++		return ret;
++
++	val->intval = !!(ret & S2MU005_MUIC_VBUS_WAKEUP);
++	return 0;
++}
++
++static enum power_supply_property s2mu005_usb_properties[] = {
++	POWER_SUPPLY_PROP_ONLINE,
++};
++
++static const struct power_supply_desc s2mu005_usb_desc = {
++	.name = "s2mu005-usb",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.properties = s2mu005_usb_properties,
++	.num_properties = ARRAY_SIZE(s2mu005_usb_properties),
++	.get_property = s2mu005_usb_get_property,
++};
++
++/* Cable reporting is optional: a failure here must never break USB data. */
++static void s2mu005_muic_init_cable(struct i2c_client *client)
++{
++	static const u8 masks[][2] = {
++		{ S2MU005_REG_CHGR_INT1M, 0xff },
++		{ S2MU005_REG_FLED_INT1M, 0xff },
++		{ S2MU005_REG_MUIC_INT1M, S2MU005_MUIC_INT1M_VAL },
++		{ S2MU005_REG_MUIC_INT2M, S2MU005_MUIC_INT2M_VAL },
++	};
++	struct power_supply_config cfg = {};
++	struct s2mu005_muic *muic;
++	int i, ret;
++
++	muic = devm_kzalloc(&client->dev, sizeof(*muic), GFP_KERNEL);
++	if (!muic)
++		return;
++
++	muic->client = client;
++	cfg.drv_data = muic;
++	cfg.fwnode = dev_fwnode(&client->dev);
++	muic->psy = devm_power_supply_register(&client->dev, &s2mu005_usb_desc,
++					       &cfg);
++	if (IS_ERR(muic->psy)) {
++		dev_warn(&client->dev, "no cable supply: %pe\n", muic->psy);
++		return;
++	}
++
++	if (client->irq <= 0)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(masks); i++) {
++		ret = i2c_smbus_write_byte_data(client, masks[i][0], masks[i][1]);
++		if (ret)
++			goto err;
++	}
++	ret = s2mu005_muic_ack(client);
++	if (ret)
++		goto err;
++
++	ret = devm_request_threaded_irq(&client->dev, client->irq, NULL,
++					s2mu005_muic_irq, IRQF_ONESHOT,
++					"s2mu005-muic", muic);
++	if (ret)
++		goto err;
++
++	ret = i2c_smbus_read_byte_data(client, S2MU005_REG_MUIC_CTRL1);
++	if (ret < 0)
++		goto err;
++	ret = i2c_smbus_write_byte_data(client, S2MU005_REG_MUIC_CTRL1,
++					ret & ~S2MU005_MUIC_CTRL1_INT_MASK);
++	if (!ret)
++		return;
++err:
++	dev_warn(&client->dev, "no cable interrupt: %d\n", ret);
++}
++
+ static int s2mu005_muic_probe(struct i2c_client *client)
+ {
+ 	int ctrl, sw, ret;
+@@ -31,6 +169,8 @@
+ 
+ 	dev_info(&client->dev, "S2MU005 MUIC routed to USB (CTRL1 %02x->%02x SW_CTRL %02x->%02x)\n",
+ 		 ctrl, (ctrl & ~0x04) | 0x10, sw, (sw & 0x03) | 0x24);
++
++	s2mu005_muic_init_cable(client);
+ 	return 0;
+ }
+ 
+@@ -49,5 +189,5 @@
+ };
+ module_i2c_driver(s2mu005_muic_driver);
+ 
+-MODULE_DESCRIPTION("Samsung S2MU005 MUIC USB data switch");
++MODULE_DESCRIPTION("Samsung S2MU005 MUIC USB data switch and cable detection");
+ MODULE_LICENSE("GPL");

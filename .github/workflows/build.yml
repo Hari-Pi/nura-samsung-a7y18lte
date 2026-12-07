@@ -1,0 +1,89 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mesa:
+        description: "Also build the Mesa fork (slow)"
+        type: boolean
+        default: false
+
+env:
+  # pmbootstrap revision the packages are tested with. Bump together with WORK_VERSION.
+  PMB_REF: 50ced16d4766c4c5c4f7bfdd48076ad36d67bbfd
+  WORK_VERSION: "9"
+  PMB_GIT: https://gitlab.nura.eco/nura/pmbootstrap.git
+  PMAPORTS_GIT: https://gitlab.nura.eco/nura/pmaports.git
+
+jobs:
+  build:
+    # Native aarch64 runner: no qemu emulation needed.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up pmbootstrap and pmaports
+        run: |
+          set -eux
+          git init -q pmbootstrap
+          git -C pmbootstrap fetch -q --depth 1 "$PMB_GIT" "$PMB_REF"
+          git -C pmbootstrap checkout -q FETCH_HEAD
+          git clone -q --depth 1 "$PMAPORTS_GIT" pmaports
+          ./ci/sync-pmaports.sh pmaports
+          mkdir -p work
+          echo "$WORK_VERSION" > work/version
+          cat > pmbootstrap.cfg <<EOF
+          [pmbootstrap]
+          aports = $PWD/pmaports
+          work = $PWD/work
+          device = samsung-a7y18lte
+          kernel = samsung-a7y18lte
+          ui = none
+          systemd = always
+          user = user
+          jobs = $(nproc)
+          is_default_channel = False
+          mirror_alpine = http://dl-cdn.alpinelinux.org/alpine/
+          mirror_postmarketos = http://mirror.postmarketos.org/postmarketos/
+
+          [providers]
+          EOF
+          echo "PMB=python3 $PWD/pmbootstrap/pmbootstrap.py -c $PWD/pmbootstrap.cfg -y --details-to-stdout" >> "$GITHUB_ENV"
+
+      - name: Lint
+        run: $PMB lint device-samsung-a7y18lte linux-samsung-a7y18lte
+
+      - name: Verify checksums
+        run: $PMB checksum --verify device-samsung-a7y18lte linux-samsung-a7y18lte
+
+      - name: Build kernel and device package
+        run: $PMB build --force linux-samsung-a7y18lte device-samsung-a7y18lte
+
+      - name: Build Mesa fork
+        if: startsWith(github.ref, 'refs/tags/') || inputs.mesa
+        run: $PMB build --force mesa
+
+      - name: Collect packages
+        run: |
+          set -eux
+          mkdir -p out
+          find work/packages -name '*.apk' \
+            \( -name 'linux-samsung-a7y18lte-*' -o -name 'device-samsung-a7y18lte-*' -o -name 'mesa-*' \) \
+            -exec cp {} out/ \;
+          ls -l out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-aarch64
+          path: out/*.apk
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/*.apk --title "$GITHUB_REF_NAME" --notes "Packages built by CI."

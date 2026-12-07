@@ -1,0 +1,115 @@
+diff -urN a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c	2026-12-05 23:03:26.910558768 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c	2026-12-05 23:03:26.919213591 -0800
+@@ -1387,8 +1387,31 @@
+ 	return vidioc_enum_fmt(file, f, true);
+ }
+ 
++/*
++ * The input planes carry a few bytes of padding for the firmware. Report them
++ * as extra lines, so that stride x height x format is exactly the allocation
++ * (generic V4L2 users compute plane offsets from the height); the encoded
++ * size stays ctx->img_width x ctx->img_height.
++ */
++static void s5p_mfc_enc_buf_size(struct s5p_mfc_ctx *ctx, int *lines,
++				 int *luma, int *chroma, int *chroma_1)
++{
++	int n = ctx->img_height;
++
++	if (ctx->stride[0]) {
++		n = max(n, DIV_ROUND_UP(ctx->luma_size, ctx->stride[0]));
++		n = max(n, 2 * DIV_ROUND_UP(ctx->chroma_size, ctx->stride[1]));
++		n = ALIGN(n, 2);
++	}
++	*lines = n;
++	*luma = ctx->stride[0] * n;
++	*chroma = ctx->stride[1] * (n / 2);
++	*chroma_1 = ctx->stride[2] * (n / 2);
++}
++
+ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
++	int lines, luma, chroma, chroma_1;
+ 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
+ 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+ 
+@@ -1405,21 +1428,22 @@
+ 		pix_fmt_mp->plane_fmt[0].sizeimage = ctx->enc_dst_buf_size;
+ 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		/* This is run on capture (encoder src) */
++		s5p_mfc_enc_buf_size(ctx, &lines, &luma, &chroma, &chroma_1);
+ 		pix_fmt_mp->width = ctx->img_width;
+-		pix_fmt_mp->height = ctx->img_height;
++		pix_fmt_mp->height = lines;
+ 
+ 		pix_fmt_mp->field = V4L2_FIELD_NONE;
+ 		pix_fmt_mp->pixelformat = ctx->src_fmt->fourcc;
+ 		pix_fmt_mp->num_planes = ctx->src_fmt->num_planes;
+ 
+ 		pix_fmt_mp->plane_fmt[0].bytesperline = ctx->stride[0];
+-		pix_fmt_mp->plane_fmt[0].sizeimage = ctx->luma_size;
++		pix_fmt_mp->plane_fmt[0].sizeimage = luma;
+ 		pix_fmt_mp->plane_fmt[1].bytesperline = ctx->stride[1];
+-		pix_fmt_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
++		pix_fmt_mp->plane_fmt[1].sizeimage = chroma;
+ 		if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->src_fmt->fourcc ==
+ 				V4L2_PIX_FMT_YVU420M) {
+ 			pix_fmt_mp->plane_fmt[2].bytesperline = ctx->stride[2];
+-			pix_fmt_mp->plane_fmt[2].sizeimage = ctx->chroma_size_1;
++			pix_fmt_mp->plane_fmt[2].sizeimage = chroma_1;
+ 		}
+ 	} else {
+ 		mfc_err("invalid buf type\n");
+@@ -1472,6 +1496,7 @@
+ 
+ static int vidioc_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
++	int lines, luma, chroma, chroma_1;
+ 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+ 	struct s5p_mfc_dev *dev = video_drvdata(file);
+ 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
+@@ -1506,14 +1531,16 @@
+ 			ctx->img_width, ctx->img_height);
+ 
+ 		s5p_mfc_hw_call(dev->mfc_ops, enc_calc_src_size, ctx);
+-		pix_fmt_mp->plane_fmt[0].sizeimage = ctx->luma_size;
++		s5p_mfc_enc_buf_size(ctx, &lines, &luma, &chroma, &chroma_1);
++		pix_fmt_mp->height = lines;
++		pix_fmt_mp->plane_fmt[0].sizeimage = luma;
+ 		pix_fmt_mp->plane_fmt[0].bytesperline = ctx->stride[0];
+-		pix_fmt_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
++		pix_fmt_mp->plane_fmt[1].sizeimage = chroma;
+ 		pix_fmt_mp->plane_fmt[1].bytesperline = ctx->stride[1];
+ 		if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->src_fmt->fourcc ==
+ 				V4L2_PIX_FMT_YVU420M) {
+ 			pix_fmt_mp->plane_fmt[2].bytesperline = ctx->stride[2];
+-			pix_fmt_mp->plane_fmt[2].sizeimage = ctx->chroma_size_1;
++			pix_fmt_mp->plane_fmt[2].sizeimage = chroma_1;
+ 		}
+ 
+ 		ctx->src_bufs_cnt = 0;
+@@ -2420,6 +2447,7 @@
+ {
+ 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(vq);
+ 	struct s5p_mfc_dev *dev = ctx->dev;
++	int lines, luma, chroma, chroma_1;
+ 
+ 	if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		if (ctx->state != MFCINST_GOT_INST) {
+@@ -2448,12 +2476,13 @@
+ 		if (*buf_count > MFC_MAX_BUFFERS)
+ 			*buf_count = MFC_MAX_BUFFERS;
+ 
+-		psize[0] = ctx->luma_size;
+-		psize[1] = ctx->chroma_size;
++		s5p_mfc_enc_buf_size(ctx, &lines, &luma, &chroma, &chroma_1);
++		psize[0] = luma;
++		psize[1] = chroma;
+ 		if (ctx->src_fmt && (ctx->src_fmt->fourcc ==
+ 					V4L2_PIX_FMT_YUV420M || ctx->src_fmt->fourcc ==
+ 					V4L2_PIX_FMT_YVU420M))
+-			psize[2] = ctx->chroma_size_1;
++			psize[2] = chroma_1;
+ 
+ 		if (IS_MFCV6_PLUS(dev)) {
+ 			alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];

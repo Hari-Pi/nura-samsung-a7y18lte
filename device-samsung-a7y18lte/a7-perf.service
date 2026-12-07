@@ -1,0 +1,12 @@
+[Unit]
+Description=a7y18lte: interrupt placement, huge pages and CPU boost levels
+After=a7-boot-ok.service multi-user.target
+
+[Service]
+Type=simple
+RemainAfterExit=yes
+ExecStart=/usr/libexec/a7y18lte/a7-perf.sh
+ExecStop=/usr/libexec/a7y18lte/a7-perf.sh stop
+
+[Install]
+WantedBy=graphical.target

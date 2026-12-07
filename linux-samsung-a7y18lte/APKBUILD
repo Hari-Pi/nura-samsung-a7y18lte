@@ -1,0 +1,121 @@
+pkgname=linux-samsung-a7y18lte
+maintainer="Harikaran Chettiyar (@Hari-Pi) <71986052+Hari-Pi@users.noreply.github.com>"
+pkgver=7.2.15
+pkgrel=18
+pkgdesc="Mainline Linux kernel for Samsung Galaxy A7 (2018) (a7y18lte)"
+arch="aarch64"
+_carch="arm64"
+_flavor="samsung-a7y18lte"
+url="https://gitlab.com/simplyluma/linux"
+license="GPL-2.0-only"
+# 32 MiB BOOT partition limit prevents embedding BTF/ftrace/kprobes in uncompressed Image
+options="!strip !check !tracedeps pmb:cross-native !pmb:kconfigcheck"
+makedepends="
+	bash
+	bc
+	bison
+	clang
+	elfutils-dev
+	findutils
+	flex
+	linux-headers
+	lld
+	llvm
+	openssl-dev
+	pahole
+	perl
+	postmarketos-installkernel
+	python3
+	zstd
+"
+
+_commit="9b20eeba6e6c18bf70c33ba8c42a355831109d4f"
+_config="config-$_flavor.$arch"
+
+source="
+	linux-$_commit.tar.gz::https://gitlab.com/simplyluma/linux/-/archive/$_commit/linux-$_commit.tar.gz
+	$_config
+	exynos7885-a7y18lte.dts
+	exynos7885-a7y18lte-dvfs.dtsi
+	0001-phy-exynos5-usbdrd-add-exynos7885.patch
+	0002-mailbox-exynos-add-exynos7885.patch
+	0003-firmware-exynos-acpm-add-exynos7885.patch
+	0004-watchdog-s3c2410-add-exynos7885.patch
+	0005-regulator-add-s2mpu08-read-only.patch
+	0006-input-imagis-add-ist4050.patch
+	0007-s2mpu08-dvfs-rail-voltage-writes.patch
+	0008-soc-exynos7885-cpu-hotplug.patch
+	0009-clk-samsung-add-exynos7885-dvfs-clk.patch
+	0010-thermal-samsung-add-exynos7885-tmu.patch
+	0011-misc-add-s2mu005-muic-usb-switch.patch
+	0012-power-reset-exynos7885-reboot-mode.patch
+	0013-firmware-exynos-acpm-add-dvfs-set-flag.patch
+	0014-misc-add-samsung-scsc-maxwell-core.patch
+	0015-wifi-add-samsung-scsc-wlan-driver.patch
+	0016-misc-s2mu005-muic-cable-detect.patch
+	0017-media-s5p-mfc-exynos7885-v11.patch
+	0018-media-s5p-mfc-exact-capture-size.patch
+	0019-media-s5p-mfc-no-run-while-aborting.patch
+	0020-media-s5p-mfc-encoder-exact-input-size.patch
+	0021-media-s5p-mfc-encoder-copy-timestamp.patch
+	0022-media-s5p-mfc-encoder-header-joined.patch
+"
+builddir="$srcdir/linux-$_commit"
+
+prepare() {
+	default_prepare
+	cp "$srcdir/$_config" .config
+
+	dts_dir="$builddir/arch/arm64/boot/dts/exynos"
+	cp "$srcdir/exynos7885-a7y18lte.dts" "$dts_dir/"
+	cp "$srcdir/exynos7885-a7y18lte-dvfs.dtsi" "$dts_dir/"
+	if ! grep -q "exynos7885-a7y18lte.dtb" "$dts_dir/Makefile"; then
+		echo "dtb-\$(CONFIG_ARCH_EXYNOS) += exynos7885-a7y18lte.dtb" >> "$dts_dir/Makefile"
+	fi
+}
+
+build() {
+	unset LDFLAGS
+	make ARCH="$_carch" LLVM=1 		KBUILD_BUILD_VERSION="$((pkgrel + 1))-postmarketOS" 		Image exynos/exynos7885-a7y18lte.dtb modules
+}
+
+package() {
+	mkdir -p "$pkgdir"/boot
+
+	# Install uncompressed Image + DTB (uniLoader chains Image directly)
+	install -Dm644 "$builddir"/arch/"$_carch"/boot/Image 		"$pkgdir"/boot/vmlinuz
+	install -Dm644 "$builddir"/arch/"$_carch"/boot/dts/exynos/exynos7885-a7y18lte.dtb 		"$pkgdir"/boot/dtbs/exynos/exynos7885-a7y18lte.dtb
+
+	make modules_install 		ARCH="$_carch" 		LLVM=1 		INSTALL_MOD_PATH="$pkgdir"/usr 		INSTALL_MOD_STRIP=1
+	rm -f "$pkgdir"/usr/lib/modules/*/build "$pkgdir"/usr/lib/modules/*/source
+
+	install -Dm644 "$builddir"/include/config/kernel.release 		"$pkgdir"/usr/share/kernel/$_flavor/kernel.release
+}
+sha512sums="
+fd341be4633d8395dbd7758ac5df2e39991befc4dd7a657dcd2ef8bca95ed3260fcedf67b6fc2a6b23aa76402cd3c6110447b49b87422adc52d928f17d314b14  linux-9b20eeba6e6c18bf70c33ba8c42a355831109d4f.tar.gz
+38cc53713d7dfabd55605f906bfd20e76942c0a42c2011228bd8b913d26ed24ec2e4a78937e2fb29af40b78c7f4dcd32b0fed43739e1ac833b4349527de5981c  config-samsung-a7y18lte.aarch64
+569e56f7416f6d8c17ffd321771dab5b949ff4cb85e02818142a031bf80e1f9db4b8d0ffab460849a4b6fb1829600738e77a62a8b4fcb052b67506bb7b55220d  exynos7885-a7y18lte.dts
+c4a22e8d0f67416fca35de99184e9ce37a52d5bcd3cb8606ba307e0540956c99a4af42d7e7c8381e6573b3d9992ed03ada89203c81913e9b6c7ed9da17a07d2d  exynos7885-a7y18lte-dvfs.dtsi
+8568bb2ce498272cc474185fc029cdbb38c44b921c8cfcfa91e1a85e94600d910a59358d5b2f91fcc38fb7bf3bf3b8414522c597b62bec05e61cd93e68a16662  0001-phy-exynos5-usbdrd-add-exynos7885.patch
+b81a8f15b0620fed732bf6fef31c8180a9059fce8fe39824544b827da2d783e7a3789a66290f218c4146cd500e0816ed242604c001288ba0682cd1940c261838  0002-mailbox-exynos-add-exynos7885.patch
+0502d8af1ef9db964998d0df653167d3458ba34cbf2d8fc31fedf4bcc2e2c1e1fc3ef613f376afec2b88a2ebf4dffc079aee5c3fb9af9c2daf709372ea1b11b1  0003-firmware-exynos-acpm-add-exynos7885.patch
+0cf348f00a40762995bdc34e0d31168627e7a9d33451d77b425621fab8def17f3ecda60e56caf306400540e5d0bfe7713c723158517172a184ad4f6e66aa579d  0004-watchdog-s3c2410-add-exynos7885.patch
+000396119e37107459c2a0f2f864fd2717d6e0ca192277aad9b965de03d2513691d71a10a71bba6d56f3b3ea638edf2485e386154eae12a71136142b26c3421e  0005-regulator-add-s2mpu08-read-only.patch
+e2ea3f6702da04c1baeb9adccd2364484d4a9ad015810385b2024aa63785c065ca7719e5454b9ecb40f587e33fa05246445bd780047249c8600cb84a44001802  0006-input-imagis-add-ist4050.patch
+ee7206277f4d17603780bdc32ebc3711ce5b5bfdc517ffe323a81222c99c1859cd01a448b36a93915a4779656ef0778648805ebc3d964468b4f35bb8a75de716  0007-s2mpu08-dvfs-rail-voltage-writes.patch
+8407f27dc99077ffeca11e7649f21f9a63e093bada3076d7f4b5e977e38953e19f01d57d0a2db92e3358eb1583184d999476919d6f2f09d289696c8c13e7ce40  0008-soc-exynos7885-cpu-hotplug.patch
+458f878f07cfce965ec7ba9956fcdf21859dbd97b30d188537421f3def070eddfa5894c967e20fb3cdc8ddfb46e61292381dea14a13aaf651922b0bd5abe9145  0009-clk-samsung-add-exynos7885-dvfs-clk.patch
+5c62bbbc0036d39907942579330ba7c11a007e6777d8a0a473849b54787cfda5a1913c3eadadfb1c9e53ce4cd391ede0b42d7e7b3c2a0e1d3950777766749056  0010-thermal-samsung-add-exynos7885-tmu.patch
+f1781d4ca0b22409c7e91fb5ee081540fc72ca56a8dc0ced017c7024e8ffff6821d801392e672cd331c4db95fe90fd26360d6dfabe19163d661b26a70d081dff  0011-misc-add-s2mu005-muic-usb-switch.patch
+c771146253a2e658ddc45c336eca72d227eed5b69f8de2422435ffe71677f397561008f904c769b51ea47a7ca82b9f04f117a9c1ab06cfc381ad04a9e0c0a5e6  0012-power-reset-exynos7885-reboot-mode.patch
+156dd764d1df0025bc5d6f25148d45851002e22cab2d2932898e00f2f030e707950996141c53aa58af7f9d9d009f75e8c9e71a90f43acbd4f30eb67589570987  0013-firmware-exynos-acpm-add-dvfs-set-flag.patch
+25c7305424273a48d58e69e49819307cefe374e601c9cdbf7fe9e38e59975fbe265ff5cd89070405a1ab20c97a15d27b3ab11da392345dfeac6e4195db4c3041  0014-misc-add-samsung-scsc-maxwell-core.patch
+d6429157ae8124dd494bac954d1866b7783bf6c27987011a47cb771c30dcf9f559416d0dd3a6d2033877dbaf4f145635ef2014f7f1baf74db79a97ca14803af7  0015-wifi-add-samsung-scsc-wlan-driver.patch
+a486693a14d6fd93d411a214e2fbdf5b78d207df26ffa789975dc5fecb1c5ab6b4b3ec2f19b976f40e156fbdf7a4309a64ff7ba85e528c8656befe0dde0802f5  0016-misc-s2mu005-muic-cable-detect.patch
+ebac04e872f40fb9487af7b0c2ee207699c8b9f2eb8625aa40bff578627af8b43ba852c4b9f1941c663914e4ab916b3ca97ef78081f28ff01618de5d9abee999  0017-media-s5p-mfc-exynos7885-v11.patch
+d5e4c22b82ad6808d5b4972d3096821d605447ebb5bd85ecfdd3eeb578b31d5564dd48299a6a09fc6406af06f9d9ef330bec75e46deb3f6dbc0a722382d039fd  0018-media-s5p-mfc-exact-capture-size.patch
+90e9afe6b2bdfc5b6f97db73785695fa8e8851846d0ba3900028b48dc728200323ebb048094c6578cce9c62e991e1fab2d24a8fcaf53a14c2054afa84a89eb7e  0019-media-s5p-mfc-no-run-while-aborting.patch
+2fd934845357df90dc9099e7bf7d4bfe7aa95602fd1f885622f5ad40cdc2d90a3ebda1e65051f46ca470cba43b5e987691847a3d20b4c37a3391b60ac9377063  0020-media-s5p-mfc-encoder-exact-input-size.patch
+3ff8a26c8af861479bc1c01356b0c3ef274a71e8b07528166bacb1de36230a582bb3641f3e88743a451e1a1c15a2e60c34bb02a2bfc54e95945dc37f6e6f34ce  0021-media-s5p-mfc-encoder-copy-timestamp.patch
+76d3a98607201751d54559a7981c7423c889dd18c9981ff4b7813262fc812d41b1bc1134544c95ab60570bd7353d38099019458d030562760bdb047f257812f7  0022-media-s5p-mfc-encoder-header-joined.patch
+"

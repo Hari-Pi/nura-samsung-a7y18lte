@@ -1,0 +1,13 @@
+[Unit]
+Description=a7y18lte: full CPU clocks while the screen is touched
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/libexec/a7y18lte/a7-touch-boost.py
+# Put the clock floors back even if the script was killed.
+ExecStopPost=/bin/sh -c 'for p in /sys/devices/system/cpu/cpufreq/policy*; do cat $p/cpuinfo_min_freq > $p/scaling_min_freq; done'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

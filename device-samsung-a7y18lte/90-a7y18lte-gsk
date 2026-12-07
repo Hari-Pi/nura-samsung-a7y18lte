@@ -1,0 +1,6 @@
+#!/bin/sh
+# systemd user environment generator: pick the GTK renderer.
+# GPU rendering is only correct with the G71-patched Mesa (mesa 26.3.1-r100+).
+# Without it fall back to the CPU renderer.
+. /usr/libexec/a7y18lte/a7-gsk-renderer.sh
+echo "GSK_RENDERER=$(a7_gsk_renderer)"

@@ -1,0 +1,106 @@
+diff --git a/drivers/mailbox/exynos-mailbox.c b/drivers/mailbox/exynos-mailbox.c
+index fa02f18..c489157 100644
+--- a/drivers/mailbox/exynos-mailbox.c
++++ b/drivers/mailbox/exynos-mailbox.c
+@@ -24,14 +24,50 @@
+ 
+ #define EXYNOS_MBOX_CHAN_COUNT		HWEIGHT32(EXYNOS_MBOX_INTGR1_MASK)
+ 
++/* Exynos7885 APM mailbox: AP raises INTGR0[31:16], receives on INTMR1/INTSR1 */
++#define EXYNOS7885_MBOX_INTGR0		0x08
++
++/**
++ * struct exynos_mbox_data - SoC specific register layout.
++ * @intgr:	interrupt generation register (doorbell to the firmware).
++ * @intgr_shift: bit of channel 0 in @intgr.
++ * @intmr:	interrupt mask register for messages towards the AP; 0 if the
++ *		interrupt is never requested, so nothing needs masking.
++ * @intmr_mask:	value that masks all of them (we only poll).
++ * @pclk_optional: the SoC's DT has no bus clock for the mailbox.
++ */
++struct exynos_mbox_data {
++	unsigned int intgr;
++	unsigned int intgr_shift;
++	unsigned int intmr;
++	u32 intmr_mask;
++	bool pclk_optional;
++};
++
++static const struct exynos_mbox_data gs101_mbox_data = {
++	.intgr = EXYNOS_MBOX_INTGR1,
++	.intgr_shift = 0,
++	.intmr = EXYNOS_MBOX_INTMR0,
++	.intmr_mask = EXYNOS_MBOX_INTMR0_MASK,
++};
++
++/* No mask write: the AP-side IRQ is not requested, ACPM polls */
++static const struct exynos_mbox_data exynos7885_mbox_data = {
++	.intgr = EXYNOS7885_MBOX_INTGR0,
++	.intgr_shift = 16,
++	.pclk_optional = true,
++};
++
+ /**
+  * struct exynos_mbox - driver's private data.
+  * @regs:	mailbox registers base address.
+  * @mbox:	pointer to the mailbox controller.
++ * @data:	SoC specific register layout.
+  */
+ struct exynos_mbox {
+ 	void __iomem *regs;
+ 	struct mbox_controller *mbox;
++	const struct exynos_mbox_data *data;
+ };
+ 
+ static int exynos_mbox_send_data(struct mbox_chan *chan, void *data)
+@@ -50,7 +86,8 @@ static int exynos_mbox_send_data(struct mbox_chan *chan, void *data)
+ 		return -EINVAL;
+ 	}
+ 
+-	writel(BIT(msg->chan_id), exynos_mbox->regs + EXYNOS_MBOX_INTGR1);
++	writel(BIT(msg->chan_id) << exynos_mbox->data->intgr_shift,
++	       exynos_mbox->regs + exynos_mbox->data->intgr);
+ 
+ 	return 0;
+ }
+@@ -80,7 +117,8 @@ static struct mbox_chan *exynos_mbox_of_xlate(struct mbox_controller *mbox,
+ }
+ 
+ static const struct of_device_id exynos_mbox_match[] = {
+-	{ .compatible = "google,gs101-mbox" },
++	{ .compatible = "google,gs101-mbox", .data = &gs101_mbox_data },
++	{ .compatible = "samsung,exynos7885-mbox", .data = &exynos7885_mbox_data },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, exynos_mbox_match);
+@@ -106,11 +144,18 @@ static int exynos_mbox_probe(struct platform_device *pdev)
+ 	if (!chans)
+ 		return -ENOMEM;
+ 
++	exynos_mbox->data = of_device_get_match_data(dev);
++	if (!exynos_mbox->data)
++		return -EINVAL;
++
+ 	exynos_mbox->regs = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(exynos_mbox->regs))
+ 		return PTR_ERR(exynos_mbox->regs);
+ 
+-	pclk = devm_clk_get_enabled(dev, "pclk");
++	if (exynos_mbox->data->pclk_optional)
++		pclk = devm_clk_get_optional_enabled(dev, "pclk");
++	else
++		pclk = devm_clk_get_enabled(dev, "pclk");
+ 	if (IS_ERR(pclk))
+ 		return dev_err_probe(dev, PTR_ERR(pclk),
+ 				     "Failed to enable clock.\n");
+@@ -126,7 +171,9 @@ static int exynos_mbox_probe(struct platform_device *pdev)
+ 	platform_set_drvdata(pdev, exynos_mbox);
+ 
+ 	/* Mask out all interrupts. We support just polling channels for now. */
+-	writel(EXYNOS_MBOX_INTMR0_MASK, exynos_mbox->regs + EXYNOS_MBOX_INTMR0);
++	if (exynos_mbox->data->intmr)
++		writel(exynos_mbox->data->intmr_mask,
++		       exynos_mbox->regs + exynos_mbox->data->intmr);
+ 
+ 	return devm_mbox_controller_register(dev, mbox);
+ }

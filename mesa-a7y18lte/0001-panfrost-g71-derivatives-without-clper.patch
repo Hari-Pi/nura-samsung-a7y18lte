@@ -1,0 +1,680 @@
+diff --git a/src/panfrost/compiler/bifrost/bifrost_nir.c b/src/panfrost/compiler/bifrost/bifrost_nir.c
+index b4a42f2..64e98ec 100644
+--- a/src/panfrost/compiler/bifrost/bifrost_nir.c
++++ b/src/panfrost/compiler/bifrost/bifrost_nir.c
+@@ -1,3 +1,7 @@
++#include "util/hash_table.h"
++#include <math.h>
++#include <stdlib.h>
++#include "util/log.h"
+ /*
+  * Copyright (C) 2020,2026 Collabora Ltd.
+  * Copyright (C) 2022 Alyssa Rosenzweig
+@@ -803,6 +807,598 @@ static bool pan_nir_lower_buf_image_access(nir_shader *nir, unsigned arch);
+ static bool bi_should_idvs(nir_shader *nir, const struct pan_compile_inputs *inputs);
+ static bool bifrost_nir_lower_vs_atomics(nir_shader *nir);
+ 
++/* Mali-G71 (arch 6.0/6.1) has no CLPER instruction: Arm's ISA table starts
++ * CLPER at 6.2 and the 0x3f0c0 encoding Mesa emits as CLPER_OLD reads 0 from
++ * the other lanes on G71. Cross-lane derivatives are therefore unavailable.
++ *
++ * Interpolated inputs are linear in screen space, so their derivatives can be
++ * computed without cross-lane reads by interpolating at +-0.25 pixel along the
++ * axis (the offset has 4 fractional bits and +0.5 clamps, so 0.25 is exact).
++ * This pass rewrites ddx/ddy by differentiating the operand symbolically:
++ * through ALU ops (chain rule), selects and phis, down to interpolated inputs,
++ * gl_FragCoord and uniform values. Anything else (texture results, memory
++ * loads, subgroup ops) gets 0, which is wrong but harmless: the broken
++ * CLPER_OLD path yields +-value instead.
++ */
++
++#define G71_DERIV_MAX_DEPTH 32
++
++struct g71_deriv_ctx {
++   unsigned axis;
++   struct hash_table *phis; /* original phi def -> derivative phi def */
++   struct hash_table *eval[2]; /* def -> its value at -0.25 / +0.25 px */
++   bool failed;
++   nir_instr *stop; /* innermost instruction the pass could not differentiate */
++   bool too_deep;
++};
++
++static nir_def *g71_deriv(nir_builder *b, struct g71_deriv_ctx *ctx,
++                          nir_def *def, unsigned depth);
++
++static nir_def *
++g71_zero(nir_builder *b, nir_def *def)
++{
++   return nir_imm_zero(b, def->num_components, def->bit_size);
++}
++
++static nir_def *
++g71_deriv_interp(nir_builder *b, struct g71_deriv_ctx *ctx,
++                 nir_intrinsic_instr *load)
++{
++   nir_intrinsic_instr *bary = nir_src_as_intrinsic(load->src[0]);
++   if (!bary)
++      return NULL;
++
++   switch (bary->intrinsic) {
++   case nir_intrinsic_load_barycentric_pixel:
++   case nir_intrinsic_load_barycentric_centroid:
++   case nir_intrinsic_load_barycentric_sample:
++      break;
++   default:
++      return NULL;
++   }
++
++   nir_def *v[2];
++   for (unsigned i = 0; i < 2; ++i) {
++      float d = i ? 0.25f : -0.25f;
++      nir_def *off = nir_imm_vec2(b, ctx->axis == 0 ? d : 0.0f,
++                                  ctx->axis == 1 ? d : 0.0f);
++      nir_def *nb = nir_load_barycentric_at_offset(
++         b, 32, off, .interp_mode = nir_intrinsic_interp_mode(bary));
++      v[i] = nir_load_interpolated_input(
++         b, load->def.num_components, load->def.bit_size, nb,
++         load->src[1].ssa, .base = nir_intrinsic_base(load),
++         .component = nir_intrinsic_component(load),
++         .dest_type = nir_intrinsic_dest_type(load),
++         .io_semantics = nir_intrinsic_io_semantics(load));
++   }
++
++   return nir_fmul_imm(b, nir_fsub(b, v[1], v[0]), 2.0);
++}
++
++static nir_def *
++g71_deriv_intrinsic(nir_builder *b, struct g71_deriv_ctx *ctx,
++                    nir_intrinsic_instr *intr)
++{
++   nir_def *def = &intr->def;
++
++   switch (intr->intrinsic) {
++   case nir_intrinsic_load_interpolated_input:
++      return g71_deriv_interp(b, ctx, intr);
++
++   case nir_intrinsic_load_frag_coord_xy:
++   case nir_intrinsic_load_pixel_coord:
++   case nir_intrinsic_load_frag_coord: {
++      nir_def *c[4];
++      for (unsigned i = 0; i < def->num_components; ++i)
++         c[i] = nir_imm_float(b, i == ctx->axis ? 1.0 : 0.0);
++      nir_def *r = nir_vec(b, c, def->num_components);
++      return def->bit_size == 16 && intr->intrinsic != nir_intrinsic_load_pixel_coord
++                ? nir_f2f16(b, r) : r;
++   }
++
++   case nir_intrinsic_load_frag_coord_z:
++   case nir_intrinsic_load_frag_coord_w:
++   case nir_intrinsic_load_frag_coord_w_rcp:
++   /* Values that are the same for every pixel of a primitive. */
++   case nir_intrinsic_load_input:
++   case nir_intrinsic_load_ubo:
++   case nir_intrinsic_load_push_constant:
++   case nir_intrinsic_load_uniform:
++      return g71_zero(b, def);
++
++   default:
++      return NULL;
++   }
++}
++
++/* Derivative of a phi: a phi of derivatives, each built at the end of its
++ * predecessor block. The memo makes loop back-edges terminate. On failure the
++ * phi still gets valid (zero) sources so the IR stays valid; the unused
++ * derivative code is removed by DCE. */
++static nir_def *
++g71_deriv_phi(nir_builder *b, struct g71_deriv_ctx *ctx, nir_phi_instr *phi,
++              unsigned depth)
++{
++   if (phi->def.bit_size == 1)
++      return NULL;
++
++   struct hash_entry *he = _mesa_hash_table_search(ctx->phis, &phi->def);
++   if (he)
++      return he->data;
++
++   nir_phi_instr *dphi = nir_phi_instr_create(b->shader);
++   nir_def_init(&dphi->instr, &dphi->def, phi->def.num_components,
++                phi->def.bit_size);
++   nir_instr_insert(nir_before_block(phi->instr.block), &dphi->instr);
++   _mesa_hash_table_insert(ctx->phis, &phi->def, &dphi->def);
++
++   nir_cursor saved = b->cursor;
++   nir_foreach_phi_src(src, phi) {
++      b->cursor = nir_after_block_before_jump(src->pred);
++      nir_def *d = ctx->failed ? NULL : g71_deriv(b, ctx, src->src.ssa, depth + 1);
++      if (!d) {
++         ctx->failed = true;
++         d = g71_zero(b, &phi->def);
++      }
++      nir_phi_instr_add_src(dphi, src->pred, d);
++   }
++   b->cursor = saved;
++
++   return ctx->failed ? NULL : &dphi->def;
++}
++
++/* Derivative of ALU source i, with its swizzle applied. Differentiating the
++ * raw source avoids re-entering on a swizzle mov forever. */
++static nir_def *
++g71_deriv_alu_src(nir_builder *b, struct g71_deriv_ctx *ctx, nir_alu_instr *alu,
++                  unsigned i, unsigned depth)
++{
++   nir_def *d = g71_deriv(b, ctx, alu->src[i].src.ssa, depth + 1);
++   if (!d)
++      return NULL;
++   unsigned n = nir_ssa_alu_instr_src_components(alu, i);
++   unsigned swz[NIR_MAX_VEC_COMPONENTS];
++   for (unsigned c = 0; c < n; ++c)
++      swz[c] = alu->src[i].swizzle[c];
++   return nir_swizzle(b, d, swz, n);
++}
++
++static nir_def *
++g71_deriv_alu(nir_builder *b, struct g71_deriv_ctx *ctx, nir_alu_instr *alu,
++              unsigned depth)
++{
++   unsigned n = nir_op_infos[alu->op].num_inputs;
++
++   if (nir_op_is_vec(alu->op)) {
++      nir_def *c[NIR_MAX_VEC_COMPONENTS];
++      for (unsigned i = 0; i < n; ++i) {
++         c[i] = g71_deriv_alu_src(b, ctx, alu, i, depth);
++         if (!c[i])
++            return NULL;
++      }
++      return nir_vec(b, c, n);
++   }
++
++   nir_def *s[3] = {NULL}, *d[3] = {NULL};
++   for (unsigned i = 0; i < n && i < 3; ++i)
++      s[i] = nir_ssa_for_alu_src(b, alu, i);
++
++#define D(i)                                                                   \
++   do {                                                                        \
++      d[i] = g71_deriv_alu_src(b, ctx, alu, i, depth);                         \
++      if (!d[i])                                                               \
++         return NULL;                                                          \
++   } while (0)
++
++   switch (alu->op) {
++   case nir_op_mov:
++      D(0);
++      return nir_mov(b, d[0]);
++   case nir_op_f2f16:
++   case nir_op_f2fmp:
++   case nir_op_f2f32:
++      D(0);
++      return nir_build_alu1(b, alu->op, d[0]);
++   case nir_op_u2f32:
++   case nir_op_i2f32:
++   case nir_op_u2f16:
++   case nir_op_i2f16: {
++      /* gl_FragCoord via pixel_coord: u2f(pixel_coord.xy) has slope 1.
++       * Any other integer is a step function of position: derivative 0
++       * (exact for quad-uniform values). Never recurse into integer code. */
++      nir_scalar sc = nir_scalar_chase_movs(nir_get_scalar(alu->src[0].src.ssa,
++                                                           alu->src[0].swizzle[0]));
++      if (alu->def.num_components == 1 && nir_scalar_is_intrinsic(sc) &&
++          nir_scalar_intrinsic_op(sc) == nir_intrinsic_load_pixel_coord) {
++         return nir_imm_floatN_t(b, sc.comp == ctx->axis ? 1.0 : 0.0,
++                                 alu->def.bit_size);
++      }
++      return g71_zero(b, &alu->def);
++   }
++
++   /* Piecewise constant: derivative 0 almost everywhere. */
++   case nir_op_ffloor:
++   case nir_op_fceil:
++   case nir_op_ftrunc:
++   case nir_op_fround_even:
++   case nir_op_fsign:
++      return g71_zero(b, &alu->def);
++
++   case nir_op_fneg:
++      D(0);
++      return nir_fneg(b, d[0]);
++   case nir_op_fabs:
++      D(0);
++      return nir_fmul(b, d[0], nir_fsign(b, s[0]));
++   case nir_op_fsat:
++      D(0);
++      return nir_bcsel(b, nir_iand(b, nir_flt(b, nir_imm_floatN_t(b, 0.0, s[0]->bit_size), s[0]),
++                                   nir_flt(b, s[0], nir_imm_floatN_t(b, 1.0, s[0]->bit_size))),
++                       d[0], g71_zero(b, &alu->def));
++   case nir_op_ffract:
++      D(0);
++      return d[0];
++   case nir_op_fadd:
++      D(0);
++      D(1);
++      return nir_fadd(b, d[0], d[1]);
++   case nir_op_fsub:
++      D(0);
++      D(1);
++      return nir_fsub(b, d[0], d[1]);
++   case nir_op_fmul:
++      D(0);
++      D(1);
++      return nir_ffma(b, d[0], s[1], nir_fmul(b, s[0], d[1]));
++   case nir_op_ffma:
++      D(0);
++      D(1);
++      D(2);
++      return nir_fadd(b, nir_ffma(b, d[0], s[1], nir_fmul(b, s[0], d[1])), d[2]);
++   case nir_op_flrp:
++      /* a + (b - a) * t */
++      D(0);
++      D(1);
++      D(2);
++      return nir_fadd(b, d[0],
++                      nir_fadd(b, nir_fmul(b, nir_fsub(b, d[1], d[0]), s[2]),
++                               nir_fmul(b, nir_fsub(b, s[1], s[0]), d[2])));
++   case nir_op_fmin:
++      D(0);
++      D(1);
++      return nir_bcsel(b, nir_flt(b, s[0], s[1]), d[0], d[1]);
++   case nir_op_fmax:
++      D(0);
++      D(1);
++      return nir_bcsel(b, nir_flt(b, s[1], s[0]), d[0], d[1]);
++   case nir_op_bcsel:
++      /* The condition is per pixel; derivative of the chosen value. */
++      D(1);
++      D(2);
++      return nir_bcsel(b, s[0], d[1], d[2]);
++   case nir_op_frcp: {
++      D(0);
++      nir_def *r = nir_frcp(b, s[0]);
++      return nir_fneg(b, nir_fmul(b, d[0], nir_fmul(b, r, r)));
++   }
++   case nir_op_fdiv: {
++      D(0);
++      D(1);
++      /* (a/b)' = (a' - (a/b) b') / b */
++      nir_def *q = nir_fdiv(b, s[0], s[1]);
++      return nir_fdiv(b, nir_fsub(b, d[0], nir_fmul(b, q, d[1])), s[1]);
++   }
++   case nir_op_fsqrt:
++      D(0);
++      return nir_fdiv(b, d[0], nir_fmul_imm(b, nir_fsqrt(b, s[0]), 2.0));
++   case nir_op_frsq: {
++      D(0);
++      nir_def *r = nir_frsq(b, s[0]);
++      return nir_fmul(b, nir_fmul_imm(b, d[0], -0.5), nir_fmul(b, r, nir_fmul(b, r, r)));
++   }
++   case nir_op_fexp2:
++      D(0);
++      return nir_fmul(b, d[0], nir_fmul_imm(b, nir_fexp2(b, s[0]), M_LN2));
++   case nir_op_flog2:
++      D(0);
++      return nir_fdiv(b, d[0], nir_fmul_imm(b, s[0], M_LN2));
++   case nir_op_fsin:
++      D(0);
++      return nir_fmul(b, d[0], nir_fcos(b, s[0]));
++   case nir_op_fcos:
++      D(0);
++      return nir_fneg(b, nir_fmul(b, d[0], nir_fsin(b, s[0])));
++   case nir_op_fpow: {
++      D(0);
++      D(1);
++      /* (a^b)' = a^b * (b' ln a + b a'/a) */
++      nir_def *p = nir_fpow(b, s[0], s[1]);
++      nir_def *t = nir_fadd(b, nir_fmul(b, d[1], nir_fmul_imm(b, nir_flog2(b, s[0]), M_LN2)),
++                            nir_fdiv(b, nir_fmul(b, s[1], d[0]), s[0]));
++      return nir_fmul(b, p, t);
++   }
++   default:
++      return NULL;
++   }
++#undef D
++}
++
++/* Value of def at the neighbouring pixel (+1 px along the axis): the
++ * instructions that produce it are copied, with interpolated inputs
++ * extrapolated by their per-pixel slope (exact, inputs are linear across the
++ * pixel) and gl_FragCoord moved by one. Used for values the chain rule cannot follow,
++ * such as texture results. Implicit-LOD texture reads need no change: every
++ * pixel of the quad shifts by the same amount, so the hardware LOD is the
++ * same. Returns NULL for anything that cannot be re-run safely (side effects,
++ * phis, non-reorderable intrinsics). */
++static nir_def *
++g71_eval_at(nir_builder *b, struct g71_deriv_ctx *ctx, nir_def *def,
++            unsigned side, unsigned depth)
++{
++   if (depth > G71_DERIV_MAX_DEPTH) {
++      ctx->too_deep = true;
++      return NULL;
++   }
++
++   struct hash_entry *he = _mesa_hash_table_search(ctx->eval[side], def);
++   if (he)
++      return he->data;
++
++   nir_instr *instr = nir_def_instr(def);
++   const float off = 1.0f; /* one pixel, like the hardware's neighbour read */
++   nir_def *r = NULL;
++
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return def;
++
++   case nir_instr_type_intrinsic: {
++      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
++      switch (intr->intrinsic) {
++      case nir_intrinsic_load_interpolated_input: {
++         nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
++         if (!bary || (bary->intrinsic != nir_intrinsic_load_barycentric_pixel &&
++                       bary->intrinsic != nir_intrinsic_load_barycentric_centroid &&
++                       bary->intrinsic != nir_intrinsic_load_barycentric_sample))
++            break;
++         /* The interpolation offset clamps below 0.5 px, so extrapolate:
++          * inputs are linear across the pixel, v(+1) = v + per-pixel slope. */
++         nir_def *slope = g71_deriv_interp(b, ctx, intr);
++         if (!slope)
++            break;
++         r = nir_fadd(b, def, nir_fmul_imm(b, slope, off));
++         break;
++      }
++      case nir_intrinsic_load_frag_coord_xy:
++      case nir_intrinsic_load_frag_coord: {
++         nir_def *c[4];
++         for (unsigned i = 0; i < def->num_components; ++i) {
++            c[i] = nir_channel(b, def, i);
++            if (i == ctx->axis)
++               c[i] = nir_fadd(b, c[i], nir_imm_floatN_t(b, off, def->bit_size));
++         }
++         r = nir_vec(b, c, def->num_components);
++         break;
++      }
++      /* Same for every pixel of the primitive, or a step function of the
++       * position that a quarter pixel does not cross. */
++      case nir_intrinsic_load_pixel_coord:
++      case nir_intrinsic_load_frag_coord_z:
++      case nir_intrinsic_load_frag_coord_w:
++      case nir_intrinsic_load_frag_coord_w_rcp:
++      case nir_intrinsic_load_input:
++      case nir_intrinsic_load_ubo:
++      case nir_intrinsic_load_push_constant:
++      case nir_intrinsic_load_uniform:
++         return def;
++      default:
++         break;
++      }
++      break;
++   }
++
++   case nir_instr_type_alu:
++   case nir_instr_type_tex: {
++      bool is_alu = instr->type == nir_instr_type_alu;
++      unsigned n = is_alu ? nir_op_infos[nir_instr_as_alu(instr)->op].num_inputs
++                          : nir_instr_as_tex(instr)->num_srcs;
++      nir_def *srcs[32];
++      if (n > ARRAY_SIZE(srcs))
++         break;
++      bool ok = true;
++      for (unsigned i = 0; i < n && ok; ++i) {
++         nir_src *s = is_alu ? &nir_instr_as_alu(instr)->src[i].src
++                             : &nir_instr_as_tex(instr)->src[i].src;
++         srcs[i] = g71_eval_at(b, ctx, s->ssa, side, depth + 1);
++         ok = srcs[i] != NULL;
++      }
++      if (!ok)
++         break;
++      /* Not yet inserted: setting the sources directly is safe, insertion
++       * adds the uses. */
++      nir_instr *copy = nir_instr_clone(b->shader, instr);
++      for (unsigned i = 0; i < n; ++i) {
++         nir_src *s = is_alu ? &nir_instr_as_alu(copy)->src[i].src
++                             : &nir_instr_as_tex(copy)->src[i].src;
++         s->ssa = srcs[i];
++      }
++      nir_builder_instr_insert(b, copy);
++      r = nir_instr_def(copy);
++      break;
++   }
++
++   default:
++      break;
++   }
++
++   if (!r) {
++      if (!ctx->stop)
++         ctx->stop = instr;
++      return NULL;
++   }
++   _mesa_hash_table_insert(ctx->eval[side], def, r);
++   return r;
++}
++
++/* Forward difference over one pixel, v(x+1) - v(x): what a fine hardware
++ * derivative computes. A sub-pixel step would read the same texel twice with
++ * nearest filtering and give 0. */
++static nir_def *
++g71_deriv_by_eval(nir_builder *b, struct g71_deriv_ctx *ctx, nir_def *def,
++                  unsigned depth)
++{
++   nir_def *hi = g71_eval_at(b, ctx, def, 1, depth);
++   if (!hi)
++      return NULL;
++   return nir_fsub(b, hi, def);
++}
++
++static nir_def *
++g71_deriv(nir_builder *b, struct g71_deriv_ctx *ctx, nir_def *def,
++          unsigned depth)
++{
++   if (depth > G71_DERIV_MAX_DEPTH) {
++      ctx->too_deep = true;
++      return NULL;
++   }
++
++   nir_instr *instr = nir_def_instr(def);
++   nir_def *r;
++   switch (instr->type) {
++   case nir_instr_type_load_const:
++   case nir_instr_type_undef:
++      return g71_zero(b, def);
++   case nir_instr_type_intrinsic:
++      r = g71_deriv_intrinsic(b, ctx, nir_instr_as_intrinsic(instr));
++      break;
++   case nir_instr_type_alu:
++      r = g71_deriv_alu(b, ctx, nir_instr_as_alu(instr), depth);
++      break;
++   case nir_instr_type_phi:
++      r = g71_deriv_phi(b, ctx, nir_instr_as_phi(instr), depth);
++      break;
++   case nir_instr_type_tex:
++      /* Float texture results only; integer texels are step functions. */
++      if (!getenv("PAN_G71_DERIV_NOTEX") &&
++          nir_alu_type_get_base_type(nir_instr_as_tex(instr)->dest_type) == nir_type_float)
++         r = g71_deriv_by_eval(b, ctx, def, depth);
++      else
++         r = NULL;
++      break;
++   default:
++      r = NULL;
++      break;
++   }
++   /* Failures unwind from the innermost call, so the first one recorded is
++    * the instruction that actually stopped the derivative. */
++   if (!r && !ctx->stop)
++      ctx->stop = instr;
++   return r;
++}
++
++/* PAN_G71_DERIV_LOG=1: one line per derivative on stderr, for evidence on
++ * what real shaders need. "G71DERIV ok" or "G71DERIV fail <reason>: <instr>". */
++static bool
++g71_deriv_log_enabled(void)
++{
++   static int on = -1;
++   if (on < 0) {
++      const char *e = getenv("PAN_G71_DERIV_LOG");
++      on = e && e[0] == '1';
++   }
++   return on;
++}
++
++static void
++g71_deriv_log(nir_shader *nir, unsigned axis, const struct g71_deriv_ctx *ctx,
++              bool ok)
++{
++   if (!g71_deriv_log_enabled())
++      return;
++   const char *name = nir->info.name ? nir->info.name : "?";
++   if (ok) {
++      fprintf(stderr, "G71DERIV ok axis=%c shader=%s\n", "xy"[axis], name);
++      return;
++   }
++   const char *why = ctx->too_deep ? "depth" : "unhandled";
++   fprintf(stderr, "G71DERIV fail %s axis=%c shader=%s: ", why, "xy"[axis], name);
++   if (ctx->stop)
++      nir_print_instr(ctx->stop, stderr);
++   fprintf(stderr, "\n");
++}
++
++static bool
++g71_lower_deriv_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   unsigned axis;
++   switch (intr->intrinsic) {
++   case nir_intrinsic_ddx:
++   case nir_intrinsic_ddx_fine:
++   case nir_intrinsic_ddx_coarse:
++      axis = 0;
++      break;
++   case nir_intrinsic_ddy:
++   case nir_intrinsic_ddy_fine:
++   case nir_intrinsic_ddy_coarse:
++      axis = 1;
++      break;
++   default:
++      return false;
++   }
++
++   struct g71_deriv_ctx ctx = {
++      .axis = axis,
++      .phis = _mesa_pointer_hash_table_create(NULL),
++      .eval = {_mesa_pointer_hash_table_create(NULL),
++               _mesa_pointer_hash_table_create(NULL)},
++   };
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_def *res = g71_deriv(b, &ctx, intr->src[0].ssa, 0);
++   _mesa_hash_table_destroy(ctx.phis, NULL);
++   _mesa_hash_table_destroy(ctx.eval[0], NULL);
++   _mesa_hash_table_destroy(ctx.eval[1], NULL);
++   g71_deriv_log(b->shader, axis, &ctx, res != NULL);
++
++   if (!res) {
++      static bool warned = false;
++      if (!warned) {
++         mesa_logw("panfrost: G71 has no cross-lane reads; a derivative of a "
++                   "non-interpolated value reads as 0");
++         warned = true;
++      }
++      res = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
++   }
++
++   nir_def_replace(&intr->def, res);
++   return true;
++}
++
++static bool
++bifrost_nir_lower_g71_derivs(nir_shader *nir)
++{
++   bool progress = nir_shader_intrinsics_pass(nir, g71_lower_deriv_instr,
++                                              nir_metadata_none, NULL);
++   if (progress) {
++      /* Remove derivative code left behind by failed attempts. */
++      NIR_PASS(_, nir, nir_opt_dce);
++   }
++   return progress;
++}
++
++static bool
++bi_is_g71(const struct pan_compile_inputs *inputs)
++{
++   if (inputs->arch != 6 || !inputs->model)
++      return false;
++   const char *e = getenv("PAN_G71_DERIV");
++   if (e && e[0] == '0')
++      return false;
++   return ((inputs->model->gpu_prod_id >> 8) & 0xff) < 2;
++}
++
+ void
+ bifrost_postprocess_nir(nir_shader *nir,
+                         const struct pan_compile_inputs *inputs,
+@@ -828,6 +1424,9 @@ bifrost_postprocess_nir(nir_shader *nir,
+    NIR_PASS(_, nir, nir_opt_move, nir_move_all);
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      if (bi_is_g71(inputs))
++         NIR_PASS(_, nir, bifrost_nir_lower_g71_derivs);
++
+       NIR_PASS(_, nir, nir_lower_is_helper_invocation);
+       NIR_PASS(_, nir, pan_nir_lower_helper_invocation);
+       NIR_PASS(_, nir, pan_nir_lower_sample_pos);
+diff --git a/src/panfrost/vulkan/panvk_vX_physical_device.c b/src/panfrost/vulkan/panvk_vX_physical_device.c
+index 3203156..fef159f 100644
+--- a/src/panfrost/vulkan/panvk_vX_physical_device.c
++++ b/src/panfrost/vulkan/panvk_vX_physical_device.c
+@@ -33,6 +33,15 @@
+ #define RESERVED_UBO_COUNT                   6
+ #define MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS (32 - RESERVED_UBO_COUNT)
+ 
++/* Mali-G71 (arch 6.0/6.1) has no CLPER, so no cross-lane reads: subgroup
++ * operations beyond BASIC give wrong results and can fault the GPU. */
++static inline bool
++panvk_no_cross_lane(const struct panvk_physical_device *device)
++{
++   return PAN_ARCH == 6 && device->model &&
++          ((device->model->gpu_prod_id >> 8) & 0xff) < 2;
++}
++
+ void
+ panvk_per_arch(get_physical_device_extensions)(
+    const struct panvk_physical_device *device,
+@@ -114,7 +123,7 @@ panvk_per_arch(get_physical_device_extensions)(
+       .KHR_shader_quad_control = PAN_ARCH >= 9,
+       .KHR_shader_relaxed_extended_instruction = true,
+       .KHR_shader_subgroup_extended_types = true,
+-      .KHR_shader_subgroup_rotate = true,
++      .KHR_shader_subgroup_rotate = !panvk_no_cross_lane(device),
+       .KHR_shader_subgroup_uniform_control_flow = PAN_ARCH >= 9,
+       .KHR_shader_terminate_invocation = true,
+       .KHR_shader_untyped_pointers = PAN_ARCH >= 9,
+@@ -215,8 +224,8 @@ panvk_per_arch(get_physical_device_extensions)(
+       .EXT_shader_module_identifier = true,
+       .EXT_shader_replicated_composites = true,
+       .EXT_shader_stencil_export = true,
+-      .EXT_shader_subgroup_ballot = true,
+-      .EXT_shader_subgroup_vote = true,
++      .EXT_shader_subgroup_ballot = !panvk_no_cross_lane(device),
++      .EXT_shader_subgroup_vote = !panvk_no_cross_lane(device),
+       .EXT_shader_tile_image = PAN_ARCH >= 9,
+       .EXT_shader_uniform_buffer_unsized_array = true,
+       .EXT_subgroup_size_control = true,
+@@ -457,8 +466,8 @@ panvk_per_arch(get_physical_device_features)(
+ 
+       /* Vulkan 1.4 */
+       .globalPriorityQuery = true,
+-      .shaderSubgroupRotate = true,
+-      .shaderSubgroupRotateClustered = true,
++      .shaderSubgroupRotate = !panvk_no_cross_lane(device),
++      .shaderSubgroupRotateClustered = !panvk_no_cross_lane(device),
+       .shaderFloatControls2 = true,
+       .shaderExpectAssume = true,
+       .rectangularLines = true,
+@@ -1053,6 +1062,7 @@ panvk_per_arch(get_physical_device_properties)(
+       .subgroupSupportedStages =
+          VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+       .subgroupSupportedOperations =
++         panvk_no_cross_lane(device) ? VK_SUBGROUP_FEATURE_BASIC_BIT :
+          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+          VK_SUBGROUP_FEATURE_SHUFFLE_BIT |

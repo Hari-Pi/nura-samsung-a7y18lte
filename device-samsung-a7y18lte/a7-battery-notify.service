@@ -1,0 +1,11 @@
+[Unit]
+Description=a7y18lte: tell UPower at once when the charging status changes
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u /usr/libexec/a7y18lte/a7-battery-notify.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

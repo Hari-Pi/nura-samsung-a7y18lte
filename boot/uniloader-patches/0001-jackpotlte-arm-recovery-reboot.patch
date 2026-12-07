@@ -1,0 +1,19 @@
+diff --git a/board/samsung/board-jackpotlte.c b/board/samsung/board-jackpotlte.c
+index aef5f6c..4d7b600 100644
+--- a/board/samsung/board-jackpotlte.c
++++ b/board/samsung/board-jackpotlte.c
+@@ -17,6 +17,14 @@ int jackpotlte_init(void)
+ {
+ 	/* Allow framebuffer to be written to */
+ 	*(int*) (DECON_F_BASE + HW_SW_TRIG_CONTROL) = 0x1281;
++
++	/*
++	 * a7y18lte bring-up: tell the Samsung bootloader that the next reset
++	 * goes to recovery (PMU INFORM2 = reset, INFORM3 = recovery), before
++	 * Linux runs, so any reset or panic lands in recovery.
++	 */
++	*(volatile unsigned int *)(0x11c80808) = 0x12345678;
++	*(volatile unsigned int *)(0x11c8080c) = 0x12345674;
+ 	return 0;
+ }
+ 

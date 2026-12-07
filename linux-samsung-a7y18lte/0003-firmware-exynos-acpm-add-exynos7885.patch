@@ -1,0 +1,42 @@
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index 942a2e9..ed41415 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -40,6 +40,7 @@
+ #define ACPM_TX_TIMEOUT_US		500000
+ 
+ #define ACPM_GS101_INITDATA_BASE	0xa000
++#define ACPM_EXYNOS7885_INITDATA_BASE	0x4b80
+ 
+ /**
+  * struct acpm_shmem - shared memory configuration information.
+@@ -742,6 +743,10 @@ static int acpm_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, acpm);
+ 
++	/* Not every SoC exposes its clocks through ACPM (yet) */
++	if (!match_data->acpm_clk_dev_name)
++		return devm_of_platform_populate(dev);
++
+ 	acpm_clk_pdev = platform_device_register_data(dev,
+ 						match_data->acpm_clk_dev_name,
+ 						PLATFORM_DEVID_NONE, NULL, 0);
+@@ -881,10 +886,18 @@ static const struct acpm_match_data acpm_gs101 = {
+ 	.acpm_clk_dev_name = "gs101-acpm-clk",
+ };
+ 
++/* Same shared memory layout as gs101, checked against the 7885 firmware */
++static const struct acpm_match_data acpm_exynos7885 = {
++	.initdata_base = ACPM_EXYNOS7885_INITDATA_BASE,
++};
++
+ static const struct of_device_id acpm_match[] = {
+ 	{
+ 		.compatible = "google,gs101-acpm-ipc",
+ 		.data = &acpm_gs101,
++	}, {
++		.compatible = "samsung,exynos7885-acpm-ipc",
++		.data = &acpm_exynos7885,
+ 	},
+ 	{},
+ };

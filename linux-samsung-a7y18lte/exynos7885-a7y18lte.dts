@@ -1,0 +1,606 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Samsung Galaxy A7 (2018) (a7y18lte, SM-A750F) device tree source.
+ *
+ * DRAFT: a copy of exynos7885-jackpotlte.dts (SM-A530F) with the model and
+ * memory map changed. Board-specific nodes (panel, keys, regulators, sensors,
+ * modem) are not ported yet. Vendor reference: AKSharma87/android_kernel_samsung_a7y18lte
+ * arch/arm64/boot/dts/exynos/exynos7885-a7y18lte_common.dtsi
+ */
+
+/dts-v1/;
+#include "exynos7885.dtsi"
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	model = "Samsung Galaxy A7 (2018)";
+	compatible = "samsung,a7y18lte", "samsung,exynos7885";
+	chassis-type = "handset";
+
+	aliases {
+		mmc0 = &mmc_0;
+		serial0 = &serial_0;
+		serial1 = &serial_1;
+		serial2 = &serial_2;
+		i2c0 = &i2c_0;
+		i2c1 = &i2c_1;
+		i2c4 = &i2c_4;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+
+		stdout-path = &serial_2;
+		/* Bring-up only: no USB or UART cable yet, the screen is the log. */
+		bootargs = "console=tty0 ignore_loglevel clk_ignore_unused pd_ignore_unused panic=10";
+
+		/* Left running by the bootloader (s3cfb.bootloaderfb=0xec000000) */
+		/*
+		 * Left running by the bootloader. width-mm/height-mm: the physical size of the 6.0" 1080x2220 AMOLED (~411 ppi),
+		 * which simpledrm reads through the "panel" phandle (pointing back at this node; a separate node would be a
+		 * supplier that never probes and would block the framebuffer forever). Without a size simpledrm assumes 96 dpi
+		 * and mutter picks scale 1: the whole UI is tiny. With it mutter picks scale 2 by itself.
+		 */
+		fb0: framebuffer@ec000000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xec000000 (1080 * 2220 * 4)>;
+			width = <1080>;
+			height = <2220>;
+			stride = <(1080 * 4)>;
+			format = "a8r8g8b8";
+			width-mm = <67>;
+			height-mm = <137>;
+			panel = <&fb0>;
+		};
+	};
+
+	/* Firmware-owned regions, from the live stock device tree (rev02) */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <1>;
+		ranges;
+
+		sec-debug@80000000 {
+			reg = <0x0 0x80000000 0x4000>;
+			no-map;
+		};
+
+		tima@b8000000 {
+			reg = <0x0 0xb8000000 0x200000>;
+			no-map;
+		};
+
+		seclog@c0000000 {
+			reg = <0x0 0xc0000000 0x80000>;
+			no-map;
+		};
+
+		bootloader@e0000000 {
+			reg = <0x0 0xe0000000 0xd00000>;
+			no-map;
+		};
+
+		wifibt-abox@e9000000 {
+			reg = <0x0 0xe9000000 0x800000>;
+			no-map;
+		};
+
+		framebuffer@ec000000 {
+			reg = <0x0 0xec000000 0x1400000>;
+			no-map;
+		};
+
+		/* modem, modem log and GNSS: 0xf5400000 - 0xffffffff */
+		modem@f5400000 {
+			reg = <0x0 0xf5400000 0xac00000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * ACPM: the APM firmware owns the S2MPU08 PMIC (over SPEEDY); Linux talks
+	 * to it through this mailbox and the SRAM tables (plan.md).
+	 * Disabled until the first read is done with the owner present: build with
+	 * A7_TEST=acpm to enable everything tagged "acpm-test".
+	 */
+	firmware {
+		acpm_ipc: power-management {
+			compatible = "samsung,exynos7885-acpm-ipc";
+			mboxes = <&ap2apm_mailbox>;
+			shmem = <&apm_sram>;
+			status = "okay";
+
+			/*
+			 * Read-only for now (the driver refuses writes). No
+			 * constraints, so the core changes nothing; consumers and
+			 * real names come once each rail is mapped.
+			 */
+			pmic {
+				compatible = "samsung,s2mpu08-pmic";
+
+				regulators {
+					LDO1 {
+						regulator-name = "ldo1";
+					};
+					LDO2 {
+						regulator-name = "ldo2";
+					};
+					LDO3 {
+						regulator-name = "ldo3";
+					};
+					LDO4 {
+						regulator-name = "ldo4";
+					};
+					LDO5 {
+						regulator-name = "ldo5";
+					};
+					LDO6 {
+						regulator-name = "ldo6";
+					};
+					LDO7 {
+						regulator-name = "ldo7";
+					};
+					LDO8 {
+						regulator-name = "ldo8";
+					};
+					LDO9 {
+						regulator-name = "ldo9";
+					};
+					LDO10 {
+						regulator-name = "ldo10";
+					};
+					LDO11 {
+						regulator-name = "ldo11";
+					};
+					LDO12 {
+						regulator-name = "ldo12";
+					};
+					LDO13 {
+						regulator-name = "ldo13";
+					};
+					LDO14 {
+						regulator-name = "ldo14";
+					};
+					LDO33 {
+						regulator-name = "ldo33";
+					};
+					LDO34 {
+						regulator-name = "ldo34";
+					};
+					LDO35 {
+						regulator-name = "ldo35";
+					};
+					LDO36 {
+						regulator-name = "ldo36";
+					};
+					LDO37 {
+						regulator-name = "ldo37";
+					};
+					BUCK1 {
+						regulator-name = "buck1";
+					};
+					buck2: BUCK2 {
+						regulator-name = "vdd_cpucl0";
+						regulator-min-microvolt = <600000>;
+						regulator-max-microvolt = <1081250>;
+						regulator-always-on;
+						regulator-boot-on;
+					};
+					buck3: BUCK3 {
+						regulator-name = "vdd_cpucl1_2";
+						regulator-min-microvolt = <600000>;
+						regulator-max-microvolt = <1000000>;
+						regulator-always-on;
+						regulator-boot-on;
+					};
+					BUCK4 {
+						regulator-name = "buck4";
+					};
+					buck5: BUCK5 {
+						regulator-name = "vdd_g3d";
+						regulator-min-microvolt = <600000>;
+						regulator-max-microvolt = <800000>;
+						regulator-always-on;
+						regulator-boot-on;
+					};
+					BUCK6 {
+						regulator-name = "buck6";
+					};
+					BUCK7 {
+						regulator-name = "buck7";
+					};
+					BUCK8 {
+						regulator-name = "buck8";
+					};
+				};
+			};
+		};
+	};
+
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x0 0x80000000 0x3d500000>,
+		      <0x0 0xc0000000 0x40000000>,
+		      <0x8 0x80000000 0x80000000>,
+		      <0x9 0x00 0x80000000>;	/* verified against live /sys/firmware/fdt, rev02 */
+	};
+
+	/* stock tsp_ldo_en: a switch on a GPIO, not a PMIC rail */
+	tsp_vdd: regulator-tsp {
+		compatible = "regulator-fixed";
+		regulator-name = "tsp_ldo_en";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&gpg2 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&key_volup &key_voldown &key_power>;
+
+		volup-key {
+			label = "Volume Up";
+			linux,code = <KEY_VOLUMEUP>;
+			gpios = <&gpa1 5 GPIO_ACTIVE_LOW>;
+		};
+
+		voldown-key {
+			label = "Volume Down";
+			linux,code = <KEY_VOLUMEDOWN>;
+			gpios = <&gpa1 6 GPIO_ACTIVE_LOW>;
+		};
+
+		power-key {
+			label = "Power";
+			linux,code = <KEY_POWER>;
+			gpios = <&gpa1 7 GPIO_ACTIVE_LOW>;
+			wakeup-source;
+		};
+	};
+};
+
+/*
+ * USB 2.0 peripheral. Nodes as in David Virag's "Add USB support to Exynos7885"
+ * series (lore: 20240804215458.404085-1-virag.david003@gmail.com), not yet
+ * merged; they belong in exynos7885.dtsi. USB PLL at 50 MHz, as that series sets.
+ */
+&{/soc@0} {
+	usb@13600000 {
+		compatible = "samsung,exynos7885-dwusb3", "samsung,exynos850-dwusb3";
+		ranges = <0x0 0x13600000 0x10000>;
+		clocks = <&cmu_fsys CLK_FSYS_USB30DRD_BUS_CLK_EARLY>,
+			 <&cmu_fsys CLK_FSYS_USB30DRD_REF_CLK>;
+		clock-names = "bus_early", "ref";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		usb@0 {
+			compatible = "snps,dwc3";
+			reg = <0x0 0x10000>;
+			interrupts = <GIC_SPI 135 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usbdrd_phy 0>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			maximum-speed = "high-speed";
+			snps,dis_u2_susphy_quirk;
+			snps,dis_enblslpm_quirk;
+		};
+	};
+
+	/*
+	 * Mali-G71 MP2. First look (2026-12-02): the bootloader leaves pd-g3d on and PLL_G3D running
+	 * at 343 MHz (26 MHz * 343 / 13 / 2), GPU_ID 0x60a00002. No power domain, clock or supply
+	 * control yet: this node only lets panfrost probe at what the bootloader left.
+	 */
+	gpu_clk: gpu-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <343000000>;
+		clock-output-names = "g3d-343";
+	};
+
+	gpu: gpu@11500000 {
+		compatible = "samsung,exynos7885-mali", "arm,mali-bifrost";
+		reg = <0x11500000 0x5000>;
+		interrupts = <GIC_SPI 159 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 160 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 158 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "job", "mmu", "gpu";
+		clocks = <&gpu_clk>;
+	};
+
+	/* thermal sensors; driver: modules/a7_tmu.c (vendor: BIG and LITTLE share the first block) */
+	tmu_cpu: tmu@10070000 {
+		compatible = "samsung,exynos7885-tmu";
+		reg = <0x10070000 0x400>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	tmu_gpu: tmu@10074000 {
+		compatible = "samsung,exynos7885-tmu";
+		reg = <0x10074000 0x400>;
+		#thermal-sensor-cells = <0>;
+	};
+
+	/* A53 cluster watchdog; our init uses it so a hang becomes a reset */
+	watchdog@10060000 {
+		compatible = "samsung,exynos7885-wdt";
+		reg = <0x10060000 0x100>;
+		interrupts = <GIC_SPI 233 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&cmu_peri CLK_GOUT_WDT0_PCLK>;
+		clock-names = "watchdog";
+		samsung,syscon-phandle = <&pmu_system_controller>;
+	};
+
+
+	scsc_wifibt: scsc_wifibt@120c0000 {
+		compatible = "samsung,scsc_wifibt";
+		reg = <0x120c0000 0x180>,
+		      <0x120e0000 0x180>,
+		      <0x12080000 0x180>;
+		interrupts = <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 21 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 286 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "MBOX", "ALIVE", "WDOG";
+		samsung,syscon-phandle = <&pmu_system_controller>;
+		samsung,acpm-ipc = <&acpm_ipc>;
+		sharedmem-base = <0xe9000000>;
+		sharedmem-size = <0x400000>;
+		status = "okay";
+	};
+
+	ap2apm_mailbox: mailbox@11c40000 {
+		compatible = "samsung,exynos7885-mbox";
+		reg = <0x11c40000 0x1000>;
+		#mbox-cells = <0>;
+		status = "okay";
+	};
+
+	/* APM SRAM; ACPM init data at +0x4b80 (read from the phone) */
+	apm_sram: sram@2052000 {
+		compatible = "mmio-sram";
+		reg = <0x2052000 0x1b000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x2052000 0x1b000>;
+		status = "disabled";
+	};
+
+	usbdrd_phy: phy@135d0000 {
+		compatible = "samsung,exynos7885-usbdrd-phy";
+		reg = <0x135d0000 0x100>;
+		clocks = <&cmu_fsys CLK_FSYS_USB30DRD_ACLK_20PHYCTRL>,
+			 <&cmu_fsys CLK_FSYS_USB20PHY_CLKCORE>;
+		clock-names = "phy", "ref";
+		/* the HS PHY reference: USB PLL at 50 MHz (vendor's only USB PLL rate), not the 26 MHz oscillator */
+		assigned-clocks = <&cmu_fsys CLK_FOUT_USB_PLL>, <&cmu_fsys CLK_MOUT_USB_PLL>;
+		assigned-clock-rates = <50000000>, <0>;
+		assigned-clock-parents = <0>, <&cmu_fsys CLK_FOUT_USB_PLL>;
+		samsung,pmu-syscon = <&pmu_system_controller>;
+		#phy-cells = <1>;
+	};
+};
+
+/*
+ * Battery fuel gauge (stock tree: s2mu005-fuelgauge@3b). Reporting only: the
+ * charger is deliberately not enabled yet. No interrupt wired so far.
+ */
+&i2c_0 {
+	status = "okay";
+
+	fuel-gauge@3b {
+		compatible = "samsung,s2mu005-fuel-gauge";
+		reg = <0x3b>;
+	};
+};
+
+/* S2MU005 (charger, MUIC, flash) at 0x3d; no node yet, the bring-up init sets the MUIC switch */
+&i2c_1 {
+	status = "okay";
+
+	muic@3d {
+		compatible = "samsung,s2mu005-muic";
+		reg = <0x3d>;
+		interrupt-parent = <&gpa2>;
+		interrupts = <2 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&muic_irq>;
+	};
+};
+
+/* Touchscreen (stock tree: ist40xx-ts@50, attention on gpa0-0) */
+&i2c_4 {
+	status = "okay";
+	samsung,i2c-max-bus-freq = <400000>;
+
+	touchscreen@50 {
+		compatible = "imagis,ist4050";
+		reg = <0x50>;
+		interrupt-parent = <&gpa0>;
+		interrupts = <0 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tsp_attn>;
+		vdd-supply = <&tsp_vdd>;
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2220>;
+	};
+};
+
+&mmc_0 {
+	status = "okay";
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	cap-mmc-highspeed;
+	non-removable;
+	mmc-hs400-enhanced-strobe;
+	card-detect-delay = <200>;
+	clock-frequency = <800000000>;
+	bus-width = <8>;
+	samsung,dw-mshc-ciu-div = <3>;
+	samsung,dw-mshc-sdr-timing = <0 4>;
+	samsung,dw-mshc-ddr-timing = <2 4>;
+	samsung,dw-mshc-hs400-timing = <0 2>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&sd0_clk_fast_slew_rate_3x &sd0_cmd &sd0_rdqs
+		     &sd0_bus1 &sd0_bus4 &sd0_bus8>;
+};
+
+&oscclk {
+	clock-frequency = <26000000>;
+};
+
+&pinctrl_alive {
+	muic_irq: muic-irq-pins {
+		samsung,pins = "gpa2-2";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	tsp_attn: tsp-attn-pins {
+		samsung,pins = "gpa0-0";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	key_volup: key-volup-pins {
+		samsung,pins = "gpa1-5";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	key_voldown: key-voldown-pins {
+		samsung,pins = "gpa1-6";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+
+	key_power: key-power-pins {
+		samsung,pins = "gpa1-7";
+		samsung,pin-function = <EXYNOS_PIN_FUNC_F>;
+		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+		samsung,pin-drv = <EXYNOS5420_PIN_DRV_LV1>;
+	};
+};
+
+&serial_2 {
+	status = "okay";
+};
+
+/*
+ * Trips from the vendor tree (exynos7885.dtsi thermal-zones: 76 and 81 C, hotplug 91/96 C). passive and hot do
+ * nothing until cooling devices (cpufreq, devfreq) are wired; critical powers off, which our images turn into a
+ * reboot to recovery. Vendor hardware trip is 115 C.
+ */
+/ {
+	thermal-zones {
+		cpu-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_cpu>;
+			trips {
+				cpu_passive: cpu-passive {
+					temperature = <76000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				cpu_hot: cpu-hot {
+					temperature = <91000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+				cpu_crit: cpu-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+		};
+
+		gpu-thermal {
+			polling-delay-passive = <500>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tmu_gpu>;
+			trips {
+				gpu_passive: gpu-passive {
+					temperature = <76000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+				gpu_crit: gpu-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+		};
+	};
+};
+
+/ {
+	reboot-mode {
+		compatible = "samsung,exynos7885-reboot-mode";
+		samsung,syscon-phandle = <&pmu_system_controller>;
+		mode-normal = <0x12345670>;
+		mode-bootloader = <0x12345671>;
+		mode-download = <0x12345671>;
+		mode-recovery = <0x12345674>;
+	};
+};
+
+#include "exynos7885-a7y18lte-dvfs.dtsi"
+
+/*
+ * The combined external interrupt of the ALIVE banks without their own GIC
+ * line (gpa2, gpq*) is SPI 16 on this SoC, as in the stock tree. With the
+ * dtsi's SPI 130 their events stay pending and never reach the CPU.
+ */
+&pinctrl_alive {
+	wakeup-interrupt-controller {
+		interrupts = <GIC_SPI 16 IRQ_TYPE_LEVEL_HIGH>;
+	};
+};
+
+/*
+ * Video codec (MFC) and its IOMMU. The bootloader leaves pd_mfcmscl on and
+ * its clocks running (clk_ignore_unused, pd_ignore_unused), so there is no
+ * clock or power-domain description yet. Addresses and interrupts are from
+ * the stock tree; the MFC is driven as the Exynos 7880's v10.
+ */
+/ {
+	/* stands for the already-running MSCL bus clock; exynos-iommu requires one */
+	clk_mfcmscl: clock-mfcmscl {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <533000000>;
+	};
+};
+
+&{/soc@0} {
+	sysmmu_mfcmscl: iommu@12c50000 {
+		compatible = "samsung,exynos-sysmmu";
+		reg = <0x12c50000 0x9000>;
+		interrupts = <GIC_SPI 198 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&clk_mfcmscl>;
+		clock-names = "sysmmu";
+		#iommu-cells = <0>;
+	};
+
+	video-codec@12c30000 {
+		compatible = "samsung,mfc-v10";
+		reg = <0x12c30000 0x10000>;
+		interrupts = <GIC_SPI 197 IRQ_TYPE_LEVEL_HIGH>;
+		iommus = <&sysmmu_mfcmscl>;
+	};
+};

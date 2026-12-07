@@ -1,0 +1,12 @@
+[Unit]
+Description=a7y18lte: reset display orientation to normal at login
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/a7y18lte/a7-orientation.sh
+TimeoutStartSec=120
+
+[Install]
+WantedBy=graphical-session.target

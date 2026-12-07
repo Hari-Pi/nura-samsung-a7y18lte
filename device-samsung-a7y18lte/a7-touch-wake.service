@@ -1,0 +1,10 @@
+[Unit]
+Description=a7y18lte: double tap to wake, ignore single touches on the dark screen
+
+[Service]
+ExecStart=/usr/libexec/a7y18lte/a7-touch-wake
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

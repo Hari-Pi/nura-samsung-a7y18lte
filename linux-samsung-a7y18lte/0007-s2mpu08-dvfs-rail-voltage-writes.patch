@@ -1,0 +1,118 @@
+s2mpu08: voltage writes for the DVFS rails (BUCK2, BUCK3, BUCK5) only
+
+diff --git a/drivers/mfd/sec-acpm.c b/drivers/mfd/sec-acpm.c
+--- a/drivers/mfd/sec-acpm.c
++++ b/drivers/mfd/sec-acpm.c
+@@ -405,6 +405,25 @@
+ 	enum sec_pmic_acpm_accesstype type;
+ };
+ 
++/*
++ * The S2MPU08 is registered read-only. Only the voltage selects of the three DVFS rails may be written,
++ * one register at a time and inside the phone's own fvmap ranges (V = 300000 + sel * 6250 uV).
++ */
++static bool sec_pmic_acpm_write_allowed(struct sec_pmic_acpm_bus_context *ctx, unsigned int reg,
++					unsigned int val)
++{
++	if (!ctx->shared->read_only)
++		return true;
++	if (ctx->type != SEC_PMIC_ACPM_ACCESSTYPE_PMIC)
++		return false;
++	switch (reg & 0xff) {
++	case 0x1d: return val >= 0x30 && val <= 0x50;	/* BUCK5 vdd_g3d: 600 - 800 mV */
++	case 0x19: return val >= 0x30 && val <= 0x70;	/* BUCK3 vdd_cpucl1_2: 600 - 1000 mV */
++	case 0x17: return val >= 0x30 && val <= 0x7d;	/* BUCK2 vdd_cpucl0: 600 - 1081.25 mV */
++	}
++	return false;
++}
++
+ static int sec_pmic_acpm_bus_write(void *context, const void *data,
+ 				   size_t count)
+ {
+@@ -416,12 +435,12 @@
+ 	const u8 *vals = &d[BITS_TO_BYTES(ACPM_ADDR_BITS)];
+ 	u8 reg;
+ 
+-	if (ctx->shared->read_only)
+-		return -EPERM;
+-
+ 	if (val_count < 1 || val_count > ACPM_MAX_BULK_DATA)
+ 		return -EINVAL;
+ 
++	if (ctx->shared->read_only && (val_count != 1 || !sec_pmic_acpm_write_allowed(ctx, d[0], vals[0])))
++		return -EPERM;
++
+ 	reg = d[0];
+ 
+ 	return pmic_ops->bulk_write(acpm, ctx->shared->acpm_chan_id, ctx->type, reg,
+@@ -459,7 +478,7 @@
+ 	struct acpm_handle *acpm = ctx->shared->acpm;
+ 	const struct acpm_pmic_ops *pmic_ops = &acpm->ops->pmic;
+ 
+-	if (ctx->shared->read_only)
++	if (ctx->shared->read_only && (mask != 0xff || !sec_pmic_acpm_write_allowed(ctx, reg, val)))
+ 		return -EPERM;
+ 
+ 	return pmic_ops->update_reg(acpm, ctx->shared->acpm_chan_id, ctx->type, reg & 0xff,
+diff --git a/drivers/regulator/s2mps11.c b/drivers/regulator/s2mps11.c
+--- a/drivers/regulator/s2mps11.c
++++ b/drivers/regulator/s2mps11.c
+@@ -2182,6 +2182,24 @@
+ 	.enable_mask	= 0xc0,					\
+ }
+ 
++#define regulator_desc_s2mpu08_dvfs(num, rname, vreg, ereg) {	\
++	.name		= rname,				\
++	.id		= num,					\
++	.of_match	= of_match_ptr(rname),			\
++	.regulators_node = of_match_ptr("regulators"),		\
++	.ops		= &s2mpu08_dvfs_ops,			\
++	.type		= REGULATOR_VOLTAGE,			\
++	.owner		= THIS_MODULE,				\
++	.min_uV		= 300000,				\
++	.uV_step	= 6250,					\
++	.n_voltages	= 256,					\
++	.vsel_reg	= vreg,					\
++	.vsel_mask	= 0xff,					\
++	.enable_reg	= ereg,					\
++	.enable_mask	= 0xc0,					\
++	.ramp_delay	= 12000,				\
++}
++
+ static const struct regulator_ops s2mpu08_ops = {
+ 	.list_voltage		= regulator_list_voltage_linear,
+ 	.map_voltage		= regulator_map_voltage_linear,
+@@ -2190,6 +2208,19 @@
+ 	/* no set or enable ops yet: this chip is registered read-only */
+ };
+ 
++/*
++ * The DVFS rails (BUCK2 cpucl0, BUCK3 cpucl1/2, BUCK5 g3d): voltage can be set, nothing else. The firmware owns
++ * enable and disable of these rails, and the bus layer refuses every other write. Ramp rate 12 mV/us as stock.
++ */
++static const struct regulator_ops s2mpu08_dvfs_ops = {
++	.list_voltage		= regulator_list_voltage_linear,
++	.map_voltage		= regulator_map_voltage_linear,
++	.is_enabled		= regulator_is_enabled_regmap,
++	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
++	.set_voltage_sel	= regulator_set_voltage_sel_regmap,
++	.set_voltage_time_sel	= regulator_set_voltage_time_sel,
++};
++
+ static const struct regulator_desc s2mpu08_regulators[] = {
+ 	regulator_desc_s2mpu08(0, "LDO1", 0x2c, 0x3f, 0x2c, 700000, 12500, 64),
+ 	regulator_desc_s2mpu08(1, "LDO2", 0x2d, 0x3f, 0x2d, 1800000, 25000, 64),
+@@ -2211,10 +2242,10 @@
+ 	regulator_desc_s2mpu08(17, "LDO36", 0x50, 0x3f, 0x50, 700000, 25000, 64),
+ 	regulator_desc_s2mpu08(18, "LDO37", 0x51, 0x3f, 0x51, 1800000, 25000, 64),
+ 	regulator_desc_s2mpu08(19, "BUCK1", 0x15, 0xff, 0x14, 300000, 6250, 256),
+-	regulator_desc_s2mpu08(20, "BUCK2", 0x17, 0xff, 0x16, 300000, 6250, 256),
+-	regulator_desc_s2mpu08(21, "BUCK3", 0x19, 0xff, 0x18, 300000, 6250, 256),
++	regulator_desc_s2mpu08_dvfs(20, "BUCK2", 0x17, 0x16),
++	regulator_desc_s2mpu08_dvfs(21, "BUCK3", 0x19, 0x18),
+ 	regulator_desc_s2mpu08(22, "BUCK4", 0x1b, 0xff, 0x1a, 300000, 6250, 256),
+-	regulator_desc_s2mpu08(23, "BUCK5", 0x1d, 0xff, 0x1c, 300000, 6250, 256),
++	regulator_desc_s2mpu08_dvfs(23, "BUCK5", 0x1d, 0x1c),
+ 	regulator_desc_s2mpu08(24, "BUCK6", 0x1f, 0xff, 0x1e, 300000, 6250, 256),
+ 	regulator_desc_s2mpu08(25, "BUCK7", 0x21, 0xff, 0x20, 600000, 12500, 256),
+ 	regulator_desc_s2mpu08(26, "BUCK8", 0x24, 0xff, 0x23, 600000, 12500, 256),

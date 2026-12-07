@@ -1,0 +1,84 @@
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 390256ed9..1167696fa 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -651,4 +651,11 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
+ source "drivers/misc/keba/Kconfig"
+ source "drivers/misc/amd-sbi/Kconfig"
+ source "drivers/misc/rp1/Kconfig"
++config S2MU005_MUIC_USB
++	bool "Samsung S2MU005 MUIC USB data routing"
++	depends on I2C
++	help
++	  Minimal S2MU005 MUIC driver that routes USB D+/D- lines to the SoC
++	  USB PHY at probe so USB gadget networking works before userspace.
++
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index fed47c767..3dce1f49b 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -74,3 +74,4 @@ obj-$(CONFIG_MCHP_LAN966X_PCI)	+= lan966x-pci.o
+ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
++obj-$(CONFIG_S2MU005_MUIC_USB)	+= s2mu005-muic-usb.o
+diff --git a/drivers/misc/s2mu005-muic-usb.c b/drivers/misc/s2mu005-muic-usb.c
+new file mode 100644
+index 000000000..c8ff87ac0
+--- /dev/null
++++ b/drivers/misc/s2mu005-muic-usb.c
+@@ -0,0 +1,53 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Minimal Samsung S2MU005 MUIC USB data-path switch.
++ * Routes micro-USB D+/D- to the Exynos7885 USB PHY at probe so Nura stage-1
++ * initramfs can bring up USB gadget networking before any userspace runs.
++ */
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++
++#define S2MU005_REG_MUIC_CTRL1		0xb2
++#define S2MU005_REG_MUIC_SW_CTRL	0xb5
++
++static int s2mu005_muic_probe(struct i2c_client *client)
++{
++	int ctrl, sw, ret;
++
++	ctrl = i2c_smbus_read_byte_data(client, S2MU005_REG_MUIC_CTRL1);
++	sw = i2c_smbus_read_byte_data(client, S2MU005_REG_MUIC_SW_CTRL);
++	if (ctrl < 0 || sw < 0)
++		return dev_err_probe(&client->dev, ctrl < 0 ? ctrl : sw,
++				     "failed to read S2MU005 MUIC\n");
++
++	ret = i2c_smbus_write_byte_data(client, S2MU005_REG_MUIC_SW_CTRL, (sw & 0x03) | 0x24);
++	if (ret)
++		return ret;
++
++	ret = i2c_smbus_write_byte_data(client, S2MU005_REG_MUIC_CTRL1, (ctrl & ~0x04) | 0x10);
++	if (ret)
++		return ret;
++
++	dev_info(&client->dev, "S2MU005 MUIC routed to USB (CTRL1 %02x->%02x SW_CTRL %02x->%02x)\n",
++		 ctrl, (ctrl & ~0x04) | 0x10, sw, (sw & 0x03) | 0x24);
++	return 0;
++}
++
++static const struct of_device_id s2mu005_muic_of_match[] = {
++	{ .compatible = "samsung,s2mu005-muic" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, s2mu005_muic_of_match);
++
++static struct i2c_driver s2mu005_muic_driver = {
++	.driver = {
++		.name = "s2mu005-muic-usb",
++		.of_match_table = s2mu005_muic_of_match,
++	},
++	.probe = s2mu005_muic_probe,
++};
++module_i2c_driver(s2mu005_muic_driver);
++
++MODULE_DESCRIPTION("Samsung S2MU005 MUIC USB data switch");
++MODULE_LICENSE("GPL");

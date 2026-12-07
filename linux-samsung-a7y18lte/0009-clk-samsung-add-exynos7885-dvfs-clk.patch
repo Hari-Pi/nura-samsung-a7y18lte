@@ -1,0 +1,269 @@
+diff --git a/drivers/clk/samsung/Kconfig b/drivers/clk/samsung/Kconfig
+index 198d8b621..09f9e60e4 100644
+--- a/drivers/clk/samsung/Kconfig
++++ b/drivers/clk/samsung/Kconfig
+@@ -112,3 +112,11 @@ config TESLA_FSD_COMMON_CLK
+ 	help
+ 	  Support for the clock controller present on the Tesla FSD SoC.
+ 	  Choose Y here only if you build for this SoC.
++
++config CLK_EXYNOS7885_DVFS
++	tristate "Exynos7885 CPU cluster and G3D DVFS clock controller"
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	depends on COMMON_CLK
++	help
++	  Direct PLL and divider clock controller for Exynos7885 CPU clusters
++	  and Mali-G71 G3D domain used by cpufreq-dt and panfrost devfreq.
+diff --git a/drivers/clk/samsung/Makefile b/drivers/clk/samsung/Makefile
+index b3c4ef4e0..976c1cbf2 100644
+--- a/drivers/clk/samsung/Makefile
++++ b/drivers/clk/samsung/Makefile
+@@ -33,3 +33,4 @@ obj-$(CONFIG_EXYNOS_ACPM_CLK)		+= clk-acpm.o
+ obj-$(CONFIG_S3C64XX_COMMON_CLK)	+= clk-s3c64xx.o
+ obj-$(CONFIG_S5PV210_COMMON_CLK)	+= clk-s5pv210.o clk-s5pv210-audss.o
+ obj-$(CONFIG_TESLA_FSD_COMMON_CLK)	+= clk-fsd.o
++obj-$(CONFIG_CLK_EXYNOS7885_DVFS)		+= clk-exynos7885-dvfs.o
+diff --git a/drivers/clk/samsung/clk-exynos7885-dvfs.c b/drivers/clk/samsung/clk-exynos7885-dvfs.c
+new file mode 100644
+index 000000000..94f9f2294
+--- /dev/null
++++ b/drivers/clk/samsung/clk-exynos7885-dvfs.c
+@@ -0,0 +1,238 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Exynos7885 CPU cluster and G3D clocks, set_rate for cpufreq-dt and panfrost devfreq.
++ *
++ * Direct PLL control proven on the phone (scripts/dvfs.py, plan.md), the vendor sequence from the owner kernel
++ * (cal-if/ cmucal PLL and CPU divider handling, exynos7885 fvmap). Voltage is not handled here: the OPP core sets the
++ * regulator (S2MPU08 BUCK2/3/5, patch 0015) before a rate rise and after a fall.
++ *
++ *  CPU cluster PLL (26 MHz ref, MHz = 26 * M / (P << S)): con at the PLL offset (M 25:16, P 13:8, S 2:0, bit4 = use
++ *  PLL, bit29 = stable, bit31 = enable); lock time at +0; cluster mux at 0x1000 (1 = switch clock, 0 = PLL), ACLK
++ *  divider 0x1800 and ATCLK divider 0x1804 raised before a rise and lowered after (kept at max(old, new) around the
++ *  switch). The mux is parked on the switch clock while the PLL is retimed; stable only shows after the mux is back.
++ *  G3D PLL at CMU_G3D + 0x120: bypass (bit4) while retiming, wait bit29, then back.
++ *
++ * DT: reg = G3D CMU, CPUCL0 (big), CPUCL1 (cpu0-3), CPUCL2 (cpu4-5); #clock-cells = <1>, ids 0 g3d, 1 big, 2 cl1, 3 cl2.
++ */
++#include <linux/clk-provider.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++struct a7_row { unsigned int mhz, m, p, s; };
++
++static const struct a7_row gpu_rows[] = {
++	{ 343, 343, 13, 1 }, { 450, 450, 13, 1 }, { 545, 545, 13, 1 }, { 676, 676, 13, 1 }, { 845, 845, 13, 1 },
++};
++static const struct a7_row little_rows[] = {
++	{ 546, 126, 3, 1 }, { 676, 156, 3, 1 }, { 1014, 117, 3, 0 }, { 1144, 132, 3, 0 }, { 1248, 144, 3, 0 },
++	{ 1352, 156, 3, 0 }, { 1482, 171, 3, 0 }, { 1586, 183, 3, 0 },
++};
++static const struct a7_row big_rows[] = {
++	{ 728, 168, 3, 1 }, { 936, 108, 3, 0 }, { 1144, 132, 3, 0 }, { 1352, 156, 3, 0 }, { 1560, 180, 3, 0 },
++	{ 1768, 204, 3, 0 }, { 1976, 228, 3, 0 },
++};
++
++struct a7_clk {
++	struct clk_hw hw;
++	void __iomem *base;
++	unsigned int pll;
++	bool cpu;
++	const struct a7_row *rows;
++	unsigned int n;
++};
++#define to_a7(h) container_of(h, struct a7_clk, hw)
++
++static DEFINE_MUTEX(a7_lock);
++
++#define PLL_USE	BIT(4)
++#define PLL_STABLE BIT(29)
++#define PLL_EN	BIT(31)
++#define PLL_FIELDS (GENMASK(25, 16) | GENMASK(13, 8) | GENMASK(2, 0))
++#define MUX	0x1000
++#define MUX_BUSY BIT(16)
++#define DIV_ACLK 0x1800
++#define DIV_ATCLK 0x1804
++
++static unsigned int a7_mhz(u32 con)
++{
++	unsigned int m = (con >> 16) & 0x3ff, p = (con >> 8) & 0x3f, s = con & 7;
++
++	return p ? DIV_ROUND_CLOSEST(26 * m, p << s) : 0;
++}
++
++static unsigned long a7_recalc(struct clk_hw *hw, unsigned long parent)
++{
++	struct a7_clk *c = to_a7(hw);
++
++	return a7_mhz(readl(c->base + c->pll)) * 1000000UL;
++}
++
++static const struct a7_row *a7_find(struct a7_clk *c, unsigned long hz)
++{
++	const struct a7_row *best = &c->rows[0];
++	unsigned int i;
++
++	for (i = 0; i < c->n; i++)
++		if (c->rows[i].mhz * 1000000UL <= hz)
++			best = &c->rows[i];
++	return best;
++}
++
++static int a7_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
++{
++	req->rate = a7_find(to_a7(hw), req->rate)->mhz * 1000000UL;
++	return 0;
++}
++
++static int a7_set_div(void __iomem *b, unsigned int off, u32 val)
++{
++	u32 v;
++
++	writel(val, b + off);
++	return readl_poll_timeout(b + off, v, !(v & MUX_BUSY), 10, 1000);
++}
++
++static int a7_cpu_pll(struct a7_clk *c, const struct a7_row *r)
++{
++	void __iomem *b = c->base;
++	u32 con, v;
++	int ret;
++
++	writel(1, b + MUX);
++	ret = readl_poll_timeout(b + MUX, v, !(v & MUX_BUSY), 10, 10000);
++	if (ret)
++		return ret;
++	con = readl(b + c->pll) & ~PLL_USE;
++	writel(con, b + c->pll);
++	readl_poll_timeout(b + c->pll, v, !(v & BIT(7)), 10, 100000);
++	con &= ~PLL_EN;
++	writel(con, b + c->pll);
++	writel(r->p * 150, b);
++	con = (con & ~PLL_FIELDS) | (r->m << 16) | (r->p << 8) | r->s | PLL_USE | PLL_EN;
++	writel(con, b + c->pll);
++	usleep_range(5000, 6000);
++	writel(0, b + MUX);
++	ret = readl_poll_timeout(b + MUX, v, !(v & MUX_BUSY), 10, 10000);
++	if (ret)
++		return ret;
++	return readl_poll_timeout(b + c->pll, v, v & PLL_STABLE, 100, 200000);
++}
++
++static int a7_gpu_pll(struct a7_clk *c, const struct a7_row *r)
++{
++	u32 old = readl(c->base + c->pll), v = old & ~PLL_USE, t;
++
++	writel(v, c->base + c->pll);
++	v = (v & ~PLL_FIELDS) | (r->m << 16) | (r->p << 8) | r->s;
++	writel(v, c->base + c->pll);
++	usleep_range(300, 400);
++	if (readl_poll_timeout(c->base + c->pll, t, t & PLL_STABLE, 100, 200000)) {
++		writel(old & ~PLL_USE, c->base + c->pll);
++		usleep_range(1000, 1100);
++		writel(old, c->base + c->pll);
++		return -ETIMEDOUT;
++	}
++	writel(v | PLL_USE, c->base + c->pll);
++	return 0;
++}
++
++static int a7_set_rate(struct clk_hw *hw, unsigned long rate, unsigned long parent)
++{
++	struct a7_clk *c = to_a7(hw);
++	const struct a7_row *r = a7_find(c, rate);
++	unsigned int cur = a7_mhz(readl(c->base + c->pll));
++	unsigned int na, nt, ca, ct;
++	int ret;
++
++	if (cur == r->mhz)
++		return 0;
++	mutex_lock(&a7_lock);
++	if (!c->cpu) {
++		ret = a7_gpu_pll(c, r);
++	} else {
++		na = max(1u, DIV_ROUND_UP(r->mhz, 700) - 1);
++		nt = max(3u, DIV_ROUND_UP(r->mhz, 400) - 1);
++		ca = max(1u, DIV_ROUND_UP(cur, 700) - 1);
++		ct = max(3u, DIV_ROUND_UP(cur, 400) - 1);
++		ret = a7_set_div(c->base, DIV_ACLK, max(na, ca)) ?: a7_set_div(c->base, DIV_ATCLK, max(nt, ct)) ?:
++		      a7_cpu_pll(c, r) ?: a7_set_div(c->base, DIV_ACLK, na) ?: a7_set_div(c->base, DIV_ATCLK, nt);
++	}
++	mutex_unlock(&a7_lock);
++	if (ret)
++		pr_err("a7_clk: %s -> %u MHz failed: %d\n", clk_hw_get_name(hw), r->mhz, ret);
++	return ret;
++}
++
++static const struct clk_ops a7_ops = {
++	.recalc_rate = a7_recalc,
++	.determine_rate = a7_determine_rate,
++	.set_rate = a7_set_rate,
++};
++
++static const struct {
++	const char *name;
++	unsigned int pll;
++	bool cpu;
++	const struct a7_row *rows;
++	unsigned int n;
++} a7_defs[] = {
++	{ "a7-g3d", 0x120, false, gpu_rows, ARRAY_SIZE(gpu_rows) },
++	{ "a7-big", 0x140, true, big_rows, ARRAY_SIZE(big_rows) },
++	{ "a7-cl1", 0x120, true, little_rows, ARRAY_SIZE(little_rows) },
++	{ "a7-cl2", 0x120, true, little_rows, ARRAY_SIZE(little_rows) },
++};
++
++static int a7_clk_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct clk_hw_onecell_data *d;
++	unsigned int i;
++	int ret;
++
++	d = devm_kzalloc(dev, struct_size(d, hws, ARRAY_SIZE(a7_defs)), GFP_KERNEL);
++	if (!d)
++		return -ENOMEM;
++	d->num = ARRAY_SIZE(a7_defs);
++	for (i = 0; i < ARRAY_SIZE(a7_defs); i++) {
++		struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, i);
++		struct clk_init_data init = { .name = a7_defs[i].name, .ops = &a7_ops, .flags = CLK_GET_RATE_NOCACHE };
++		struct a7_clk *c;
++
++		if (!res)
++			return -EINVAL;
++		c = devm_kzalloc(dev, sizeof(*c), GFP_KERNEL);
++		if (!c)
++			return -ENOMEM;
++		c->base = devm_ioremap(dev, res->start, resource_size(res));
++		if (!c->base)
++			return -ENOMEM;
++		c->pll = a7_defs[i].pll;
++		c->cpu = a7_defs[i].cpu;
++		c->rows = a7_defs[i].rows;
++		c->n = a7_defs[i].n;
++		c->hw.init = &init;
++		ret = devm_clk_hw_register(dev, &c->hw);
++		if (ret)
++			return ret;
++		d->hws[i] = &c->hw;
++		dev_info(dev, "%s at %lu MHz\n", a7_defs[i].name, a7_recalc(&c->hw, 0) / 1000000);
++	}
++	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, d);
++}
++
++static const struct of_device_id a7_clk_of_match[] = { { .compatible = "samsung,exynos7885-a7-dvfs-clk" }, { } };
++MODULE_DEVICE_TABLE(of, a7_clk_of_match);
++
++static struct platform_driver a7_clk_driver = {
++	.probe = a7_clk_probe,
++	.driver = { .name = "a7y18lte-dvfs-clk", .of_match_table = a7_clk_of_match },
++};
++module_platform_driver(a7_clk_driver);
++
++MODULE_DESCRIPTION("Exynos7885 CPU cluster and G3D clocks");
++MODULE_LICENSE("GPL");

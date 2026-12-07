@@ -1,0 +1,142 @@
+pkgname=device-samsung-a7y18lte
+maintainer="Harikaran Chettiyar (@Hari-Pi) <71986052+Hari-Pi@users.noreply.github.com>"
+pkgdesc="Samsung Galaxy A7 (2018)"
+pkgver=6
+pkgrel=0
+url="https://nura.eco"
+license="MIT"
+arch="aarch64"
+options="!check !archcheck !pmb:crossdirect"
+depends="
+	linux-samsung-a7y18lte
+	postmarketos-base
+	postmarketos-base-systemd
+	wlr-randr
+	python3
+	glib
+"
+makedepends="devicepkg-dev gcc musl-dev linux-headers"
+source="
+	10-a7-nosuspend.conf
+	10-a7-watchdog.conf
+	80-a7y18lte.preset
+	90-a7y18lte-gsk
+	90-a7y18lte-p2p0.conf
+	90-a7y18lte.rules
+	a7-battery-notify.py
+	a7-battery-notify.service
+	a7-boot-ok.service
+	a7-perf.service
+	a7-perf.sh
+	a7-gsk-renderer.sh
+	a7-mfc-firmware.service
+	a7-mfc-firmware.sh
+	a7-mfc.conf
+	a7-orientation.service
+	a7-orientation.sh
+	a7-touch-boost.py
+	a7-touch-boost.service
+	a7-touch-wake.c
+	a7-touch-wake.service
+	a7-usb-watch.service
+	a7-usb-watch.sh
+	a7y18lte-gsk.sh
+	a7y18lte-modules.conf
+	deviceinfo
+	kernel-cmdline.conf
+	modules-initfs
+"
+
+build() {
+	devicepkg_build $startdir $pkgname
+	${CC:-gcc} $CFLAGS -Wall -Werror -o a7-touch-wake "$srcdir"/a7-touch-wake.c $LDFLAGS
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+
+	install -Dm644 "$srcdir"/90-a7y18lte.rules 		"$pkgdir"/usr/lib/udev/rules.d/90-a7y18lte.rules
+	install -Dm644 "$srcdir"/10-a7-watchdog.conf 		"$pkgdir"/etc/systemd/system.conf.d/10-a7-watchdog.conf
+	install -Dm644 "$srcdir"/10-a7-nosuspend.conf 		"$pkgdir"/etc/systemd/logind.conf.d/10-a7-nosuspend.conf
+	install -Dm755 "$srcdir"/90-a7y18lte-gsk \
+		"$pkgdir"/usr/lib/systemd/user-environment-generators/90-a7y18lte-gsk
+	install -Dm644 "$srcdir"/a7-gsk-renderer.sh \
+		"$pkgdir"/usr/libexec/a7y18lte/a7-gsk-renderer.sh
+	install -Dm644 "$srcdir"/a7y18lte-gsk.sh 		"$pkgdir"/etc/profile.d/a7y18lte-gsk.sh
+	install -Dm644 "$srcdir"/a7y18lte-modules.conf 		"$pkgdir"/etc/modules-load.d/a7y18lte.conf
+	install -Dm644 "$srcdir"/90-a7y18lte-p2p0.conf \
+		"$pkgdir"/usr/lib/NetworkManager/conf.d/90-a7y18lte-p2p0.conf
+
+	install -Dm644 "$srcdir"/80-a7y18lte.preset 		"$pkgdir"/usr/lib/systemd/system-preset/80-a7y18lte.preset
+	install -Dm644 "$srcdir"/a7-boot-ok.service 		"$pkgdir"/usr/lib/systemd/system/a7-boot-ok.service
+	install -Dm755 "$srcdir"/a7-usb-watch.sh 		"$pkgdir"/usr/libexec/a7y18lte/a7-usb-watch.sh
+	install -Dm644 "$srcdir"/a7-usb-watch.service 		"$pkgdir"/usr/lib/systemd/system/a7-usb-watch.service
+
+	install -Dm755 "$srcdir"/a7-orientation.sh 		"$pkgdir"/usr/libexec/a7y18lte/a7-orientation.sh
+	install -Dm644 "$srcdir"/a7-orientation.service 		"$pkgdir"/usr/lib/systemd/user/a7-orientation.service
+	mkdir -p "$pkgdir"/usr/lib/systemd/user/graphical-session.target.wants
+	ln -s ../a7-orientation.service 		"$pkgdir"/usr/lib/systemd/user/graphical-session.target.wants/a7-orientation.service
+
+	install -Dm755 "$srcdir"/a7-touch-boost.py 		"$pkgdir"/usr/libexec/a7y18lte/a7-touch-boost.py
+	install -Dm644 "$srcdir"/a7-touch-boost.service 		"$pkgdir"/usr/lib/systemd/system/a7-touch-boost.service
+
+	install -Dm755 "$srcdir"/a7-battery-notify.py 		"$pkgdir"/usr/libexec/a7y18lte/a7-battery-notify.py
+	install -Dm644 "$srcdir"/a7-battery-notify.service 		"$pkgdir"/usr/lib/systemd/system/a7-battery-notify.service
+
+	mkdir -p "$pkgdir"/etc/systemd/system/multi-user.target.wants
+	ln -s /usr/lib/systemd/system/a7-battery-notify.service 		"$pkgdir"/etc/systemd/system/multi-user.target.wants/a7-battery-notify.service
+	ln -s /usr/lib/systemd/system/a7-touch-boost.service 		"$pkgdir"/etc/systemd/system/multi-user.target.wants/a7-touch-boost.service
+	ln -s /usr/lib/systemd/system/a7-usb-watch.service 		"$pkgdir"/etc/systemd/system/multi-user.target.wants/a7-usb-watch.service
+	ln -s /usr/lib/systemd/system/a7-boot-ok.service 		"$pkgdir"/etc/systemd/system/multi-user.target.wants/a7-boot-ok.service
+
+	install -Dm755 "$srcdir"/a7-perf.sh "$pkgdir"/usr/libexec/a7y18lte/a7-perf.sh
+	install -Dm644 "$srcdir"/a7-perf.service "$pkgdir"/usr/lib/systemd/system/a7-perf.service
+	mkdir -p "$pkgdir"/etc/systemd/system/graphical.target.wants
+	ln -s /usr/lib/systemd/system/a7-perf.service "$pkgdir"/etc/systemd/system/graphical.target.wants/a7-perf.service
+
+	# video codec firmware, copied from VENDOR on first boot
+	install -Dm755 "$srcdir"/a7-mfc-firmware.sh "$pkgdir"/usr/libexec/a7y18lte/a7-mfc-firmware.sh
+	install -Dm644 "$srcdir"/a7-mfc-firmware.service "$pkgdir"/usr/lib/systemd/system/a7-mfc-firmware.service
+	ln -s /usr/lib/systemd/system/a7-mfc-firmware.service "$pkgdir"/etc/systemd/system/multi-user.target.wants/a7-mfc-firmware.service
+	install -Dm644 "$srcdir"/a7-mfc.conf "$pkgdir"/etc/modprobe.d/a7-mfc.conf
+
+	# double tap to wake (gdbus asks the shell to wake the screen)
+	install -Dm755 a7-touch-wake "$pkgdir"/usr/libexec/a7y18lte/a7-touch-wake
+	install -Dm644 "$srcdir"/a7-touch-wake.service "$pkgdir"/usr/lib/systemd/system/a7-touch-wake.service
+	ln -s /usr/lib/systemd/system/a7-touch-wake.service "$pkgdir"/etc/systemd/system/multi-user.target.wants/a7-touch-wake.service
+
+	# Suspend is not ported yet: mask sleep targets so idle only blanks display
+	for t in sleep suspend hibernate hybrid-sleep suspend-then-hibernate; do
+		ln -sf /dev/null "$pkgdir"/etc/systemd/system/$t.target
+	done
+}
+sha512sums="
+6af1082086ee77a980f1bf4b1a6e2eca6e68a0029098e453bb1eddb222b10a025bb3d0211ec3efd141dbdd483cfe45714f5bd14a511b6c56f18b743e054e6357  10-a7-nosuspend.conf
+bd29838a245b68382a0b1786a43f989faf0cf3b407dba257ef376cbfdafd7acdc85f09461452fb436f7b4eeed7e06b4a971f6e48d0a2638d09ae46acd75b9f85  10-a7-watchdog.conf
+c97b12a4be45b6db1309f7d49f062f593ccca12f6074c6c16dda187a67aa6675208f82d3a20531ee21cb57afbdb81efe9dba76d9ead56b9b48a2dc2c6d7022f9  80-a7y18lte.preset
+9f59044c58914f890872bdaf552ac13c1fd8d52abaa2f51d7883aff800250b59c4b91595aee43810240624e6d5d77a5fc98fe1baf52050405f4148de9701d26d  90-a7y18lte-gsk
+13654ec49018d4d7f8ad6fb8fa469438d7602e5356112cf76dc53fab2b93a5da7cc7750f4009cb2343a1d428b878a66e070d57c5c08284361c825fbb5dd673cd  90-a7y18lte-p2p0.conf
+85a7ac1c5a8e65a00aaaf293281542b9e62aad1fde4337e6c86358b497f5d5ad9f34c4335b4adbe2671d0a508ea7d8925865fd78b68981cf20b2c19d8498a6ea  90-a7y18lte.rules
+0d0c91f609620444fca2b3d4b75454e8ab698f33c254607420b8327908c1d690abadd86c28b3a424c5c26643235478fe62db7d7b906ef2cd910b7bdbb605fc7c  a7-battery-notify.py
+354d370d2fde6b9fe875f5e956d129b38095ee9baaa5f2a59bc096c6c263468e98ad1fd19c5f8567ded1efcb1ef0e51fb097e289b728a05c81a5c8f3d5d7e6f3  a7-battery-notify.service
+29eb70846fcfa9afe0cd383e6be07b19416552fe4705a1acfd8e62b75a09fb61a47b15df8d0457ade38a7873b3aefdc416d5a08da489c80ea85369064e9596a1  a7-boot-ok.service
+33d27d4cfdbf84a7bdcd05a92269c15847ec5f0afb1fbe209b0008bfc2b76b8868534dfd697558cd473b6cac372a72ead11edf0d27a4f4cde9d3768f679a3d7f  a7-perf.service
+fbcc072363ed170a1b0854526fac30cb80c692e4ac7e0cf00e7e94588feb377eb22b99d6e47ed92fde416e16983f2c3f408ba8e4caceaa18a4d0453f56eb6dc9  a7-perf.sh
+eafa38763ac178f30a2b7e3a8a0fbcf89c9a9aa5aabfb245af04e48b270ad70005f6225553e85831754cba34c4fc4687ebe10af71913f887555c57dc9951b99a  a7-gsk-renderer.sh
+17b9fe48489ca747eab5342967ab29e770d4d264291a8b42856d24367212ddb6121a6f27d6348f1ac9434700eadff52233189acd008ed2408f36d40279d62a0c  a7-mfc-firmware.service
+75c6049f100dcee8fc2ce55fe7ed042a51a8dadef44c6938c893c307683de1bcc4248d8e6b41f456c800fde3835437066907eb7bbd0dbff505e446d1bccb4deb  a7-mfc-firmware.sh
+8172728241b262f9bfecd4d31d67b93356bbfe5b8b12696388f07b0620dc082caec2d28c07b32ed25558d16e98e4e3564a6900cdd545a08b2a5eb0bff82b0b35  a7-mfc.conf
+9e6ed3f7b6604ec6b7bd547b09f989cd76454827b3be4cb96dc835621bc7819f52e508eb0e0240ae2a0e876172c3706a80b3f6fca02ba2406ee75ebb32cfbbca  a7-orientation.service
+c725609a26545e94ca1335e3427b7f56662c32e44145a7fbcf1208189fd2bdb65133d169636add257cadf545d77b88317f09d2ee38ae7171c062977af1470c26  a7-orientation.sh
+f87758ce65dcfd3d6d8019d6b0b53c1e87b327e786a7e1dfbdf31b18d872ffd3ece0070643e8ad0f8413abc7afe6e1f52961559c55b3c179533f439c7c97f983  a7-touch-boost.py
+74df3ae0bfcaef567cbe00f96bfe85d1eef6f1b9b2e4ee66edfed5b90a687e2425bc4472fc5bdd1f29244cfe745cedcd4bcb9db46d740bf22f662eab84d96ee0  a7-touch-boost.service
+26c2431a9f68e76cb15ab0c460d01842ffeb7efaa6268730b538fbae41d4176adbd448f2ba8413c8960aba2ed94c4e9cf565ad4b65ee5531e66c12a4428efc5b  a7-touch-wake.c
+40d607fc15d88ac6c2cc205df78234a17497808ce55c1a023908a5cad9c847bd3c535ba69a34508be053a77c23135fb5aacc084f1bf146239f6968d26116b240  a7-touch-wake.service
+78ba9d22ab8af5a4fb11b43c19df42a6e78303b70ea600e2ef55d152d1c29bdaf9584b049f3f50f3a7d2aee65180c2d2c0cfa7e54e61efaa28ca544627afaa22  a7-usb-watch.service
+aa8c1f780ea7e95b9285a746da4e1c04989dfc0c7c7ee4c5f7b5b77db14a7eb37dc3ed84b1daeb53f88149e13de276043e29b2b2ec84c4cf357fdcfbcd69c3f9  a7-usb-watch.sh
+300a56a8decb4a7754e164c7524aac96e68150e140166198e11e66e424d8a99081491384e069a80257602d66ec312554352acdf10e4ebcbfbfcb2c21a2683dfa  a7y18lte-gsk.sh
+444f36c02dfecf1a4b1adfef10d50ac88f1cf199327c90b6cdfcdfabf713cf998629c3bf59655a1317b114080c0eade19224e6a5e1eab601aee9fe4cb4156671  a7y18lte-modules.conf
+d43f974c7e14e3acbe581237692b3fd35504d4782cf19cadae1ab7000dc0d01cea8d305b74ef2872a05489c3a57d27fc5297007dfdd2fa311d6d84c3c336c44b  deviceinfo
+284aabac1d7bb1c913f7898eae206b1045e23dc3ffd6bc16bf3d876bf05b78e2900e1fc94297da3e3785647164f3ef8cc828b972fc9ecf8e84f15ea6e19fc575  kernel-cmdline.conf
+4195dfb2c8cd65c15f90697695f924ab5f82d363126c85f4c4e80009dfa7ff861f5db177c7df881840a8ed1f420b21d2b31dbc52df1a51b58082e915d36cb726  modules-initfs
+"

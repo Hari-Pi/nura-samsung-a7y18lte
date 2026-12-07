@@ -1,0 +1,11 @@
+[Unit]
+Description=a7y18lte: copy the video codec firmware from the VENDOR partition
+ConditionPathExists=!/lib/firmware/s5p-mfc-v10.fw
+Before=graphical.target display-manager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/a7y18lte/a7-mfc-firmware.sh
+
+[Install]
+WantedBy=multi-user.target

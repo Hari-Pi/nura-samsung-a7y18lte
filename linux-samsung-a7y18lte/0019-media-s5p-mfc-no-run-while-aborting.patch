@@ -1,0 +1,20 @@
+diff -urN a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c	2026-12-05 22:58:02.349658010 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c	2026-12-05 22:58:02.355012564 -0800
+@@ -2183,6 +2183,16 @@
+ 	/* Last frame has already been sent to MFC
+ 	 * Now obtaining frames from MFC buffer */
+ 
++	/*
++	 * A context that is being aborted is waiting for the interrupt of the
++	 * frame that just finished; starting a new command here would clear
++	 * the wake-up flags before the waiter sees them.
++	 */
++	if (ctx->state == MFCINST_ABORT) {
++		test_and_clear_bit(0, &dev->hw_lock);
++		return;
++	}
++
+ 	s5p_mfc_clock_on(dev);
+ 	s5p_mfc_clean_ctx_int_flags(ctx);
+ 

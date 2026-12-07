@@ -1,0 +1,119 @@
+diff --git a/drivers/power/reset/Kconfig b/drivers/power/reset/Kconfig
+index 124afb99f..18ee31ba2 100644
+--- a/drivers/power/reset/Kconfig
++++ b/drivers/power/reset/Kconfig
+@@ -364,4 +364,13 @@ config POWER_RESET_QEMU_VIRT_CTRL
+ 	  Say Y here if you are running Linux on a QEMU virtual machine that
+ 	  provides this controller, such as the m68k virt machine.
+ 
++config EXYNOS7885_REBOOT_MODE
++	bool "Samsung Exynos7885 PMU reboot mode driver"
++	depends on OF && MFD_SYSCON
++	select REBOOT_MODE
++	help
++	  Writes Samsung PMU INFORM2 (reset flag) and INFORM3 (boot reason)
++	  on reboot and exposes a boot_ok sysfs attribute for safe two-stage
++	  persistent booting.
++
+ endif
+diff --git a/drivers/power/reset/Makefile b/drivers/power/reset/Makefile
+index d7ae97241..7b70aa437 100644
+--- a/drivers/power/reset/Makefile
++++ b/drivers/power/reset/Makefile
+@@ -42,3 +42,4 @@ obj-$(CONFIG_POWER_RESET_SC27XX) += sc27xx-poweroff.o
+ obj-$(CONFIG_NVMEM_REBOOT_MODE) += nvmem-reboot-mode.o
+ obj-$(CONFIG_POWER_MLXBF) += pwr-mlxbf.o
+ obj-$(CONFIG_POWER_RESET_QEMU_VIRT_CTRL) += qemu-virt-ctrl.o
++obj-$(CONFIG_EXYNOS7885_REBOOT_MODE) += exynos7885-reboot-mode.o
+diff --git a/drivers/power/reset/exynos7885-reboot-mode.c b/drivers/power/reset/exynos7885-reboot-mode.c
+new file mode 100644
+index 000000000..7f5b2aa06
+--- /dev/null
++++ b/drivers/power/reset/exynos7885-reboot-mode.c
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Samsung Exynos7885 PMU reboot-mode driver.
++ */
++#include <linux/mfd/syscon.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/reboot-mode.h>
++#include <linux/regmap.h>
++
++#define EXYNOS_PMU_INFORM2	0x808
++#define EXYNOS_PMU_INFORM3	0x80c
++#define EXYNOS_RESET_MAGIC	0x12345678
++#define EXYNOS_NORMAL_MAGIC	0x12345670
++
++struct exynos7885_reboot_mode {
++	struct regmap *regmap;
++	struct reboot_mode_driver reboot;
++};
++
++static int exynos7885_reboot_mode_write(struct reboot_mode_driver *reboot,
++					unsigned int magic)
++{
++	struct exynos7885_reboot_mode *ctx =
++		container_of(reboot, struct exynos7885_reboot_mode, reboot);
++	int ret;
++
++	ret = regmap_write(ctx->regmap, EXYNOS_PMU_INFORM2, EXYNOS_RESET_MAGIC);
++	if (ret)
++		return ret;
++	return regmap_write(ctx->regmap, EXYNOS_PMU_INFORM3, magic);
++}
++
++static ssize_t boot_ok_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct exynos7885_reboot_mode *ctx = dev_get_drvdata(dev);
++	int ret = exynos7885_reboot_mode_write(&ctx->reboot, EXYNOS_NORMAL_MAGIC);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(boot_ok);
++
++static int exynos7885_reboot_mode_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct exynos7885_reboot_mode *ctx;
++	int ret;
++
++	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++
++	ctx->regmap = syscon_regmap_lookup_by_phandle(dev->of_node, "samsung,syscon-phandle");
++	if (IS_ERR(ctx->regmap))
++		return dev_err_probe(dev, PTR_ERR(ctx->regmap), "no syscon\n");
++
++	ctx->reboot.dev = dev;
++	ctx->reboot.write = exynos7885_reboot_mode_write;
++	platform_set_drvdata(pdev, ctx);
++
++	ret = devm_reboot_mode_register(dev, &ctx->reboot);
++	if (ret)
++		return ret;
++
++	return device_create_file(dev, &dev_attr_boot_ok);
++}
++
++static const struct of_device_id exynos7885_reboot_mode_of_match[] = {
++	{ .compatible = "samsung,exynos7885-reboot-mode" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, exynos7885_reboot_mode_of_match);
++
++static struct platform_driver exynos7885_reboot_mode_driver = {
++	.probe = exynos7885_reboot_mode_probe,
++	.driver = {
++		.name = "exynos7885-reboot-mode",
++		.of_match_table = exynos7885_reboot_mode_of_match,
++	},
++};
++module_platform_driver(exynos7885_reboot_mode_driver);
++
++MODULE_DESCRIPTION("Samsung Exynos7885 PMU reboot mode driver");
++MODULE_LICENSE("GPL");

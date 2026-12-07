@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * CPU/GPU scaling, dev builds only (A7_TEST=dev, included from exynos7885-a7y18lte.dts): clocks from modules/a7_clk.c,
+ * voltages from the S2MPU08 DVFS rails, OPP levels from the vendor fvmap (plan.md), capped at the levels proven in
+ * the sweep and the performance mode: little 1352, big 1560, GPU 845 MHz (boot levels 1014 / 1352 / 343). Cooling maps
+ * hook the passive trips of the thermal zones to cpufreq and devfreq.
+ */
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	/* the little tables carry <target min max>: BUCK3 serves both little clusters, the rail takes the higher request */
+	opp_big: opp-table-big {
+		compatible = "operating-points-v2";
+		opp-shared;
+		opp-728000000  { opp-hz = /bits/ 64 <728000000>;  opp-microvolt = <668750>; };
+		opp-936000000  { opp-hz = /bits/ 64 <936000000>;  opp-microvolt = <725000>; };
+		opp-1144000000 { opp-hz = /bits/ 64 <1144000000>; opp-microvolt = <781250>; };
+		opp-1352000000 { opp-hz = /bits/ 64 <1352000000>; opp-microvolt = <850000>; };
+		opp-1560000000 { opp-hz = /bits/ 64 <1560000000>; opp-microvolt = <918750>; };
+		/* turbo-mode: off during boot, a7-perf.service enables them (sweep levels, plan.md) */
+		opp-1768000000 { opp-hz = /bits/ 64 <1768000000>; opp-microvolt = <993750>; turbo-mode; };
+		opp-1976000000 { opp-hz = /bits/ 64 <1976000000>; opp-microvolt = <1081250>; turbo-mode; };
+	};
+
+	opp_little1: opp-table-little1 {
+		compatible = "operating-points-v2";
+		opp-shared;
+		opp-546000000  { opp-hz = /bits/ 64 <546000000>;  opp-microvolt = <637500 637500 1000000>; };
+		opp-676000000  { opp-hz = /bits/ 64 <676000000>;  opp-microvolt = <675000 675000 1000000>; };
+		opp-1014000000 { opp-hz = /bits/ 64 <1014000000>; opp-microvolt = <775000 775000 1000000>; };
+		opp-1144000000 { opp-hz = /bits/ 64 <1144000000>; opp-microvolt = <818750 818750 1000000>; };
+		opp-1248000000 { opp-hz = /bits/ 64 <1248000000>; opp-microvolt = <862500 862500 1000000>; };
+		opp-1352000000 { opp-hz = /bits/ 64 <1352000000>; opp-microvolt = <887500 887500 1000000>; };
+		opp-1482000000 { opp-hz = /bits/ 64 <1482000000>; opp-microvolt = <950000 950000 1000000>; turbo-mode; };
+		opp-1586000000 { opp-hz = /bits/ 64 <1586000000>; opp-microvolt = <993750 993750 1000000>; turbo-mode; };
+	};
+
+	opp_little2: opp-table-little2 {
+		compatible = "operating-points-v2";
+		opp-shared;
+		opp-546000000  { opp-hz = /bits/ 64 <546000000>;  opp-microvolt = <637500 637500 1000000>; };
+		opp-676000000  { opp-hz = /bits/ 64 <676000000>;  opp-microvolt = <675000 675000 1000000>; };
+		opp-1014000000 { opp-hz = /bits/ 64 <1014000000>; opp-microvolt = <775000 775000 1000000>; };
+		opp-1144000000 { opp-hz = /bits/ 64 <1144000000>; opp-microvolt = <818750 818750 1000000>; };
+		opp-1248000000 { opp-hz = /bits/ 64 <1248000000>; opp-microvolt = <862500 862500 1000000>; };
+		opp-1352000000 { opp-hz = /bits/ 64 <1352000000>; opp-microvolt = <887500 887500 1000000>; };
+		opp-1482000000 { opp-hz = /bits/ 64 <1482000000>; opp-microvolt = <950000 950000 1000000>; turbo-mode; };
+		opp-1586000000 { opp-hz = /bits/ 64 <1586000000>; opp-microvolt = <993750 993750 1000000>; turbo-mode; };
+	};
+
+	opp_gpu: opp-table-gpu {
+		compatible = "operating-points-v2";
+		opp-343000000 { opp-hz = /bits/ 64 <343000000>; opp-microvolt = <600000>; };
+		opp-450000000 { opp-hz = /bits/ 64 <450000000>; opp-microvolt = <643750>; };
+		opp-545000000 { opp-hz = /bits/ 64 <545000000>; opp-microvolt = <681250>; };
+		opp-676000000 { opp-hz = /bits/ 64 <676000000>; opp-microvolt = <718750>; };
+		/* 845 MHz: vendor fvmap level at 800 mV (BUCK5 fence max); added 2026-12-04, 3 min soak 45 C, 0 faults */
+		opp-845000000 { opp-hz = /bits/ 64 <845000000>; opp-microvolt = <800000>; };
+	};
+
+	thermal-zones {
+		cpu-thermal {
+			cooling-maps {
+				map-little1 {
+					trip = <&cpu_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map-little2 {
+					trip = <&cpu_passive>;
+					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+				map-big {
+					trip = <&cpu_passive>;
+					cooling-device = <&cpu6 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+		gpu-thermal {
+			cooling-maps {
+				map-gpu {
+					trip = <&gpu_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+/* dynamic-power-coefficient: typical A53/A73 estimates, not measured; they only steer energy-aware placement */
+&cpu0 { capacity-dmips-mhz = <530>; dynamic-power-coefficient = <110>; clocks = <&a7clk 2>; cpu-supply = <&buck3>; operating-points-v2 = <&opp_little1>; #cooling-cells = <2>; };
+&cpu1 { capacity-dmips-mhz = <530>; dynamic-power-coefficient = <110>; clocks = <&a7clk 2>; cpu-supply = <&buck3>; operating-points-v2 = <&opp_little1>; #cooling-cells = <2>; };
+&cpu2 { capacity-dmips-mhz = <530>; dynamic-power-coefficient = <110>; clocks = <&a7clk 2>; cpu-supply = <&buck3>; operating-points-v2 = <&opp_little1>; #cooling-cells = <2>; };
+&cpu3 { capacity-dmips-mhz = <530>; dynamic-power-coefficient = <110>; clocks = <&a7clk 2>; cpu-supply = <&buck3>; operating-points-v2 = <&opp_little1>; #cooling-cells = <2>; };
+&cpu4 { capacity-dmips-mhz = <530>; dynamic-power-coefficient = <110>; clocks = <&a7clk 3>; cpu-supply = <&buck3>; operating-points-v2 = <&opp_little2>; #cooling-cells = <2>; };
+&cpu5 { capacity-dmips-mhz = <530>; dynamic-power-coefficient = <110>; clocks = <&a7clk 3>; cpu-supply = <&buck3>; operating-points-v2 = <&opp_little2>; #cooling-cells = <2>; };
+&cpu6 { capacity-dmips-mhz = <1024>; dynamic-power-coefficient = <350>; clocks = <&a7clk 1>; cpu-supply = <&buck2>; operating-points-v2 = <&opp_big>; #cooling-cells = <2>; };
+&cpu7 { capacity-dmips-mhz = <1024>; dynamic-power-coefficient = <350>; clocks = <&a7clk 1>; cpu-supply = <&buck2>; operating-points-v2 = <&opp_big>; #cooling-cells = <2>; };
+
+&gpu {
+	clocks = <&a7clk 0>;
+	mali-supply = <&buck5>;
+	operating-points-v2 = <&opp_gpu>;
+	#cooling-cells = <2>;
+};
+
+/* inside soc@0: 32-bit addresses */
+&soc {
+	a7clk: clock-controller@11400000 {
+		compatible = "samsung,exynos7885-a7-dvfs-clk";
+		reg = <0x11400000 0x1000>, <0x10900000 0x2000>, <0x10800000 0x2000>, <0x10a00000 0x2000>;
+		#clock-cells = <1>;
+	};
+};

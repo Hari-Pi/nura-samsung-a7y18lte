@@ -1,0 +1,12 @@
+diff -urN a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c	2026-12-05 23:13:24.968967897 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c	2026-12-05 23:13:24.972376569 -0800
+@@ -263,7 +263,7 @@
+ 		.type = V4L2_CTRL_TYPE_MENU,
+ 		.minimum = V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE,
+ 		.maximum = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
+-		.default_value = V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE,
++		.default_value = V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME,
+ 		.menu_skip_mask = 0,
+ 	},
+ 	{

@@ -1,0 +1,121 @@
+diff -urN a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c	2026-12-05 21:49:38.616517482 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c	2026-12-05 21:49:38.620691328 -0800
+@@ -43,6 +43,10 @@
+ module_param_named(mem, mfc_mem_size, charp, 0644);
+ MODULE_PARM_DESC(mem, "Preallocated memory size for the firmware and context buffers");
+ 
++static bool mfc_enc;
++module_param_named(enc, mfc_enc, bool, 0444);
++MODULE_PARM_DESC(enc, "Register the (experimental) encoder node");
++
+ /* Helper functions for interrupt processing */
+ 
+ /* Remove from hw execution round robin */
+@@ -1445,13 +1449,14 @@
+ 	v4l2_info(&dev->v4l2_dev,
+ 		  "decoder registered as /dev/video%d\n", dev->vfd_dec->num);
+ 
+-	ret = video_register_device(dev->vfd_enc, VFL_TYPE_VIDEO, 0);
++	ret = mfc_enc ? video_register_device(dev->vfd_enc, VFL_TYPE_VIDEO, 0) : 0;
+ 	if (ret) {
+ 		v4l2_err(&dev->v4l2_dev, "Failed to register video device\n");
+ 		goto err_enc_reg;
+ 	}
+-	v4l2_info(&dev->v4l2_dev,
+-		  "encoder registered as /dev/video%d\n", dev->vfd_enc->num);
++	if (mfc_enc)
++		v4l2_info(&dev->v4l2_dev,
++			  "encoder registered as /dev/video%d\n", dev->vfd_enc->num);
+ 
+ 	pr_debug("%s--\n", __func__);
+ 	return 0;
+diff -urN a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c	2026-12-05 21:49:38.613269801 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c	2026-12-05 21:49:38.621807975 -0800
+@@ -343,10 +343,34 @@
+ }
+ 
+ /* Get format */
++/*
++ * The firmware wants a few bytes of padding after each plane (MFC v8+).
++ * Report them as extra lines, so that stride x height x format is exactly
++ * the allocation; generic V4L2 users (GStreamer) otherwise recompute a
++ * smaller size and discard the buffers on a flush. The picture is still
++ * given by the crop rectangle.
++ */
++static void s5p_mfc_dec_buf_size(struct s5p_mfc_ctx *ctx, int *lines,
++				 int *luma, int *chroma, int *chroma_1)
++{
++	int n = ctx->buf_height;
++
++	if (ctx->stride[0]) {
++		n = max(n, DIV_ROUND_UP(ctx->luma_size, ctx->stride[0]));
++		n = max(n, 2 * DIV_ROUND_UP(ctx->chroma_size, ctx->stride[1]));
++		n = ALIGN(n, 2);
++	}
++	*lines = n;
++	*luma = ctx->stride[0] * n;
++	*chroma = ctx->stride[1] * (n / 2);
++	*chroma_1 = ctx->stride[2] * (n / 2);
++}
++
+ static int vidioc_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
+ 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+ 	struct v4l2_pix_format_mplane *pix_mp;
++	int lines, luma, chroma, chroma_1;
+ 
+ 	mfc_debug_enter();
+ 	pix_mp = &f->fmt.pix_mp;
+@@ -366,21 +390,22 @@
+ 		   of the movie, the buffer is bigger and
+ 		   further processing stages should crop to this
+ 		   rectangle. */
++		s5p_mfc_dec_buf_size(ctx, &lines, &luma, &chroma, &chroma_1);
+ 		pix_mp->width = ctx->buf_width;
+-		pix_mp->height = ctx->buf_height;
++		pix_mp->height = lines;
+ 		pix_mp->field = V4L2_FIELD_NONE;
+ 		pix_mp->num_planes = ctx->dst_fmt->num_planes;
+ 		/* Set pixelformat to the format in which MFC
+ 		   outputs the decoded frame */
+ 		pix_mp->pixelformat = ctx->dst_fmt->fourcc;
+ 		pix_mp->plane_fmt[0].bytesperline = ctx->stride[0];
+-		pix_mp->plane_fmt[0].sizeimage = ctx->luma_size;
++		pix_mp->plane_fmt[0].sizeimage = luma;
+ 		pix_mp->plane_fmt[1].bytesperline = ctx->stride[1];
+-		pix_mp->plane_fmt[1].sizeimage = ctx->chroma_size;
++		pix_mp->plane_fmt[1].sizeimage = chroma;
+ 		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->dst_fmt->fourcc ==
+ 				V4L2_PIX_FMT_YVU420M) {
+ 			pix_mp->plane_fmt[2].bytesperline = ctx->stride[2];
+-			pix_mp->plane_fmt[2].sizeimage = ctx->chroma_size_1;
++			pix_mp->plane_fmt[2].sizeimage = chroma_1;
+ 		}
+ 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		/* This is run on OUTPUT
+@@ -940,6 +965,7 @@
+ 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(vq);
+ 	struct s5p_mfc_dev *dev = ctx->dev;
+ 	const struct v4l2_format_info *format;
++	int lines, luma, chroma, chroma_1;
+ 
+ 	/* Video output for decoding (source)
+ 	 * this can be set after getting an instance */
+@@ -979,11 +1005,12 @@
+ 						*buf_count, *plane_count);
+ 	if (ctx->state == MFCINST_HEAD_PARSED &&
+ 	    vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+-		psize[0] = ctx->luma_size;
+-		psize[1] = ctx->chroma_size;
++		s5p_mfc_dec_buf_size(ctx, &lines, &luma, &chroma, &chroma_1);
++		psize[0] = luma;
++		psize[1] = chroma;
+ 		if (ctx->dst_fmt->fourcc == V4L2_PIX_FMT_YUV420M || ctx->dst_fmt->fourcc ==
+ 				V4L2_PIX_FMT_YVU420M)
+-			psize[2] = ctx->chroma_size_1;
++			psize[2] = chroma_1;
+ 		if (IS_MFCV6_PLUS(dev))
+ 			alloc_devs[0] = ctx->dev->mem_dev[BANK_L_CTX];
+ 		else

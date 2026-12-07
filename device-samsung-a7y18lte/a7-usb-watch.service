@@ -1,0 +1,10 @@
+[Unit]
+Description=a7y18lte: reconnect USB gadget when host has not configured it
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/libexec/a7y18lte/a7-usb-watch.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

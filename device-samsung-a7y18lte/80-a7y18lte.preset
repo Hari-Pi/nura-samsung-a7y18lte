@@ -1,0 +1,7 @@
+enable a7-usb-watch.service
+enable a7-boot-ok.service
+enable a7-battery-notify.service
+enable a7-touch-boost.service
+enable a7-perf.service
+enable a7-touch-wake.service
+enable a7-mfc-firmware.service

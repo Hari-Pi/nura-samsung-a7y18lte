@@ -1,0 +1,285 @@
+diff --git a/drivers/mfd/sec-acpm.c b/drivers/mfd/sec-acpm.c
+index d11fbf5b9..c9471c5ca 100644
+--- a/drivers/mfd/sec-acpm.c
++++ b/drivers/mfd/sec-acpm.c
+@@ -30,6 +30,7 @@ struct sec_pmic_acpm_platform_data {
+ 
+ 	unsigned int acpm_chan_id;
+ 	u8 speedy_channel;
++	bool read_only;
+ 
+ 	const struct regmap_config *regmap_cfg_common;
+ 	const struct regmap_config *regmap_cfg_pmic;
+@@ -80,6 +81,24 @@ static const struct regmap_access_table s2mpg10_common_precious_table = {
+ 	.n_yes_ranges = ARRAY_SIZE(s2mpg10_common_precious_registers),
+ };
+ 
++/*
++ * S2MPU08: block 0 holds the chip ID, block 1 the regulators. Interrupt
++ * registers (block 1, 0x00-0x02) clear on read; nothing here reads them.
++ */
++static const struct regmap_config s2mpu08_regmap_config_common = {
++	.name = "common",
++	.reg_bits = ACPM_ADDR_BITS,
++	.val_bits = 8,
++	.max_register = 0x00,
++};
++
++static const struct regmap_config s2mpu08_regmap_config_pmic = {
++	.name = "pmic",
++	.reg_bits = ACPM_ADDR_BITS,
++	.val_bits = 8,
++	.max_register = 0x51,
++};
++
+ static const struct regmap_config s2mpg10_regmap_config_common = {
+ 	.name = "common",
+ 	.reg_bits = ACPM_ADDR_BITS,
+@@ -366,6 +385,7 @@ static const struct regmap_config s2mpg11_regmap_config_meter = {
+ };
+ 
+ struct sec_pmic_acpm_shared_bus_context {
++	bool read_only;
+ 	struct acpm_handle *acpm;
+ 	unsigned int acpm_chan_id;
+ 	u8 speedy_channel;
+@@ -396,6 +416,9 @@ static int sec_pmic_acpm_bus_write(void *context, const void *data,
+ 	const u8 *vals = &d[BITS_TO_BYTES(ACPM_ADDR_BITS)];
+ 	u8 reg;
+ 
++	if (ctx->shared->read_only)
++		return -EPERM;
++
+ 	if (val_count < 1 || val_count > ACPM_MAX_BULK_DATA)
+ 		return -EINVAL;
+ 
+@@ -420,6 +443,11 @@ static int sec_pmic_acpm_bus_read(void *context, const void *reg_buf, size_t reg
+ 
+ 	reg = r[0];
+ 
++	/* single registers use the plain READ message */
++	if (val_size == 1)
++		return pmic_ops->read_reg(acpm, ctx->shared->acpm_chan_id, ctx->type, reg,
++					  ctx->shared->speedy_channel, val_buf);
++
+ 	return pmic_ops->bulk_read(acpm, ctx->shared->acpm_chan_id, ctx->type, reg,
+ 				   ctx->shared->speedy_channel, val_size, val_buf);
+ }
+@@ -431,6 +459,9 @@ static int sec_pmic_acpm_bus_reg_update_bits(void *context, unsigned int reg, un
+ 	struct acpm_handle *acpm = ctx->shared->acpm;
+ 	const struct acpm_pmic_ops *pmic_ops = &acpm->ops->pmic;
+ 
++	if (ctx->shared->read_only)
++		return -EPERM;
++
+ 	return pmic_ops->update_reg(acpm, ctx->shared->acpm_chan_id, ctx->type, reg & 0xff,
+ 				    ctx->shared->speedy_channel, val, mask);
+ }
+@@ -491,7 +522,9 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
+ 	if (IS_ERR(acpm))
+ 		return dev_err_probe(dev, PTR_ERR(acpm), "failed to get acpm\n");
+ 
+-	irq = platform_get_irq(pdev, 0);
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq == -ENXIO)
++		irq = 0;
+ 	if (irq < 0)
+ 		return irq;
+ 
+@@ -502,6 +535,7 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
+ 	shared_ctx->acpm = acpm;
+ 	shared_ctx->acpm_chan_id = pdata->acpm_chan_id;
+ 	shared_ctx->speedy_channel = pdata->speedy_channel;
++	shared_ctx->read_only = pdata->read_only;
+ 
+ 	regmap_common = sec_pmic_acpm_regmap_init(dev, shared_ctx, SEC_PMIC_ACPM_ACCESSTYPE_COMMON,
+ 						  pdata->regmap_cfg_common, true);
+@@ -520,10 +554,12 @@ static int sec_pmic_acpm_probe(struct platform_device *pdev)
+ 			return PTR_ERR(regmap);
+ 	}
+ 
+-	regmap = sec_pmic_acpm_regmap_init(dev, shared_ctx, SEC_PMIC_ACPM_ACCESSTYPE_METER,
+-					   pdata->regmap_cfg_meter, true);
+-	if (IS_ERR(regmap))
+-		return PTR_ERR(regmap);
++	if (pdata->regmap_cfg_meter) {
++		regmap = sec_pmic_acpm_regmap_init(dev, shared_ctx, SEC_PMIC_ACPM_ACCESSTYPE_METER,
++						   pdata->regmap_cfg_meter, true);
++		if (IS_ERR(regmap))
++			return PTR_ERR(regmap);
++	}
+ 
+ 	ret = sec_pmic_probe(dev, pdata->device_type, irq, regmap_pmic, NULL);
+ 	if (ret)
+@@ -559,8 +595,19 @@ static const struct sec_pmic_acpm_platform_data s2mpg11_data = {
+ 	.regmap_cfg_meter = &s2mpg11_regmap_config_meter,
+ };
+ 
++static const struct sec_pmic_acpm_platform_data s2mpu08_data = {
++	.device_type = S2MPU08,
++	.acpm_chan_id = 2,
++	.speedy_channel = 0,
++	/* bring-up: refuse every write until each rail's consumer is mapped */
++	.read_only = true,
++	.regmap_cfg_common = &s2mpu08_regmap_config_common,
++	.regmap_cfg_pmic = &s2mpu08_regmap_config_pmic,
++};
++
+ static const struct of_device_id sec_pmic_acpm_of_match[] = {
+ 	{ .compatible = "samsung,s2mpg10-pmic", .data = &s2mpg10_data, },
++	{ .compatible = "samsung,s2mpu08-pmic", .data = &s2mpu08_data, },
+ 	{ .compatible = "samsung,s2mpg11-pmic", .data = &s2mpg11_data, },
+ 	{ },
+ };
+diff --git a/drivers/mfd/sec-common.c b/drivers/mfd/sec-common.c
+index fe92bc4a3..4a8662b5a 100644
+--- a/drivers/mfd/sec-common.c
++++ b/drivers/mfd/sec-common.c
+@@ -111,6 +111,11 @@ static const struct resource s2mu005_muic_resources[] = {
+ 	DEFINE_RES_IRQ_NAMED(S2MU005_IRQ_MUIC_DETACH, "detach"),
+ };
+ 
++/* S2MPU08 (Exynos7885): regulators only so far; the RTC comes later */
++static const struct mfd_cell s2mpu08_devs[] = {
++	MFD_CELL_NAME("s2mpu08-regulator"),
++};
++
+ static const struct mfd_cell s2mu005_devs[] = {
+ 	MFD_CELL_NAME("s2mu005-charger"),
+ 	MFD_CELL_OF("s2mu005-flash", NULL, NULL, 0, 0, "samsung,s2mu005-flash"),
+@@ -127,6 +132,9 @@ static void sec_pmic_dump_rev(struct sec_pmic_dev *sec_pmic)
+ 	case S2MPG11:
+ 		/* For s2mpg1x, the revision is in a different regmap */
+ 		return;
++	case S2MPU08:
++		/* PMIC register 0 is a clear-on-read interrupt; the ID is elsewhere */
++		return;
+ 	case S2MU005:
+ 		reg = S2MU005_REG_ID;
+ 		mask = S2MU005_ID_MASK;
+@@ -271,6 +279,10 @@ int sec_pmic_probe(struct device *dev, int device_type, unsigned int irq,
+ 		sec_devs = s2mpu05_devs;
+ 		num_sec_devs = ARRAY_SIZE(s2mpu05_devs);
+ 		break;
++	case S2MPU08:
++		sec_devs = s2mpu08_devs;
++		num_sec_devs = ARRAY_SIZE(s2mpu08_devs);
++		break;
+ 	case S2MU005:
+ 		sec_devs = s2mu005_devs;
+ 		num_sec_devs = ARRAY_SIZE(s2mu005_devs);
+diff --git a/drivers/mfd/sec-irq.c b/drivers/mfd/sec-irq.c
+index 42862807b..44cf4f5dc 100644
+--- a/drivers/mfd/sec-irq.c
++++ b/drivers/mfd/sec-irq.c
+@@ -487,6 +487,7 @@ struct regmap_irq_chip_data *sec_irq_init(struct sec_pmic_dev *sec_pmic)
+ 		sec_irq_chip = &s5m8767_irq_chip;
+ 		break;
+ 	case S2DOS05:
++	case S2MPU08: /* no interrupt support yet, so no mask writes */
+ 		return NULL;
+ 	case S2MPA01:
+ 		sec_irq_chip = &s2mps14_irq_chip;
+diff --git a/drivers/regulator/s2mps11.c b/drivers/regulator/s2mps11.c
+index 0fb54617b..defb0a086 100644
+--- a/drivers/regulator/s2mps11.c
++++ b/drivers/regulator/s2mps11.c
+@@ -2160,6 +2160,66 @@ static int s2mps11_handle_ext_control(struct s2mps11_info *s2mps11,
+ 	return ret;
+ }
+ 
++/*
++ * S2MPU08 (Exynos7885). Voltage ranges from the Samsung a7y18lte kernel;
++ * every value decoded from the live registers is inside the stock DT ranges.
++ * Bits 7:6 of the control register select the enable source (0 = off).
++ */
++#define regulator_desc_s2mpu08(num, rname, vreg, vmask, ereg, minv, step, nv) {	\
++	.name		= rname,				\
++	.id		= num,					\
++	.of_match	= of_match_ptr(rname),			\
++	.regulators_node = of_match_ptr("regulators"),		\
++	.ops		= &s2mpu08_ops,				\
++	.type		= REGULATOR_VOLTAGE,			\
++	.owner		= THIS_MODULE,				\
++	.min_uV		= minv,					\
++	.uV_step	= step,					\
++	.n_voltages	= nv,					\
++	.vsel_reg	= vreg,					\
++	.vsel_mask	= vmask,				\
++	.enable_reg	= ereg,					\
++	.enable_mask	= 0xc0,					\
++}
++
++static const struct regulator_ops s2mpu08_ops = {
++	.list_voltage		= regulator_list_voltage_linear,
++	.map_voltage		= regulator_map_voltage_linear,
++	.is_enabled		= regulator_is_enabled_regmap,
++	.get_voltage_sel	= regulator_get_voltage_sel_regmap,
++	/* no set or enable ops yet: this chip is registered read-only */
++};
++
++static const struct regulator_desc s2mpu08_regulators[] = {
++	regulator_desc_s2mpu08(0, "LDO1", 0x2c, 0x3f, 0x2c, 700000, 12500, 64),
++	regulator_desc_s2mpu08(1, "LDO2", 0x2d, 0x3f, 0x2d, 1800000, 25000, 64),
++	regulator_desc_s2mpu08(2, "LDO3", 0x2f, 0x3f, 0x2f, 700000, 25000, 64),
++	regulator_desc_s2mpu08(3, "LDO4", 0x30, 0x3f, 0x30, 500000, 12500, 64),
++	regulator_desc_s2mpu08(4, "LDO5", 0x31, 0x3f, 0x31, 700000, 12500, 64),
++	regulator_desc_s2mpu08(5, "LDO6", 0x32, 0x3f, 0x32, 700000, 12500, 64),
++	regulator_desc_s2mpu08(6, "LDO7", 0x33, 0x3f, 0x33, 700000, 25000, 64),
++	regulator_desc_s2mpu08(7, "LDO8", 0x34, 0x3f, 0x34, 300000, 25000, 64),
++	regulator_desc_s2mpu08(8, "LDO9", 0x35, 0x3f, 0x35, 300000, 25000, 64),
++	regulator_desc_s2mpu08(9, "LDO10", 0x36, 0x3f, 0x36, 300000, 25000, 64),
++	regulator_desc_s2mpu08(10, "LDO11", 0x37, 0x3f, 0x37, 300000, 25000, 64),
++	regulator_desc_s2mpu08(11, "LDO12", 0x38, 0x3f, 0x38, 700000, 12500, 64),
++	regulator_desc_s2mpu08(12, "LDO13", 0x39, 0x3f, 0x39, 700000, 25000, 64),
++	regulator_desc_s2mpu08(13, "LDO14", 0x3a, 0x3f, 0x3a, 1800000, 25000, 64),
++	regulator_desc_s2mpu08(14, "LDO33", 0x4d, 0x3f, 0x4d, 700000, 25000, 64),
++	regulator_desc_s2mpu08(15, "LDO34", 0x4e, 0x3f, 0x4e, 1800000, 25000, 64),
++	regulator_desc_s2mpu08(16, "LDO35", 0x4f, 0x3f, 0x4f, 1800000, 25000, 64),
++	regulator_desc_s2mpu08(17, "LDO36", 0x50, 0x3f, 0x50, 700000, 25000, 64),
++	regulator_desc_s2mpu08(18, "LDO37", 0x51, 0x3f, 0x51, 1800000, 25000, 64),
++	regulator_desc_s2mpu08(19, "BUCK1", 0x15, 0xff, 0x14, 300000, 6250, 256),
++	regulator_desc_s2mpu08(20, "BUCK2", 0x17, 0xff, 0x16, 300000, 6250, 256),
++	regulator_desc_s2mpu08(21, "BUCK3", 0x19, 0xff, 0x18, 300000, 6250, 256),
++	regulator_desc_s2mpu08(22, "BUCK4", 0x1b, 0xff, 0x1a, 300000, 6250, 256),
++	regulator_desc_s2mpu08(23, "BUCK5", 0x1d, 0xff, 0x1c, 300000, 6250, 256),
++	regulator_desc_s2mpu08(24, "BUCK6", 0x1f, 0xff, 0x1e, 300000, 6250, 256),
++	regulator_desc_s2mpu08(25, "BUCK7", 0x21, 0xff, 0x20, 600000, 12500, 256),
++	regulator_desc_s2mpu08(26, "BUCK8", 0x24, 0xff, 0x23, 600000, 12500, 256),
++};
++
+ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ {
+ 	struct sec_pmic_dev *iodev = dev_get_drvdata(pdev->dev.parent);
+@@ -2217,6 +2277,11 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
+ 		regulators = s2mpu05_regulators;
+ 		BUILD_BUG_ON(ARRAY_SIZE(s2mpu05_regulators) > S2MPS_REGULATOR_MAX);
+ 		break;
++	case S2MPU08:
++		rdev_num = ARRAY_SIZE(s2mpu08_regulators);
++		regulators = s2mpu08_regulators;
++		BUILD_BUG_ON(ARRAY_SIZE(s2mpu08_regulators) > S2MPS_REGULATOR_MAX);
++		break;
+ 	default:
+ 		return dev_err_probe(&pdev->dev, -ENODEV,
+ 				     "Unsupported device type %d\n",
+@@ -2274,6 +2339,7 @@ static const struct platform_device_id s2mps11_pmic_id[] = {
+ 	{ .name = "s2mps15-regulator", .driver_data = S2MPS15X },
+ 	{ .name = "s2mpu02-regulator", .driver_data = S2MPU02 },
+ 	{ .name = "s2mpu05-regulator", .driver_data = S2MPU05 },
++	{ .name = "s2mpu08-regulator", .driver_data = S2MPU08 },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(platform, s2mps11_pmic_id);
+diff --git a/include/linux/mfd/samsung/core.h b/include/linux/mfd/samsung/core.h
+index 6191f409d..12a38dffb 100644
+--- a/include/linux/mfd/samsung/core.h
++++ b/include/linux/mfd/samsung/core.h
+@@ -48,6 +48,7 @@ enum sec_device_type {
+ 	S2MPU02,
+ 	S2MPU05,
+ 	S2MU005,
++	S2MPU08,
+ };
+ 
+ /**

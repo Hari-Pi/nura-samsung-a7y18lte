@@ -1,0 +1,119 @@
+diff --git a/drivers/thermal/samsung/Kconfig b/drivers/thermal/samsung/Kconfig
+index e1e8035d2..7a4c9c972 100644
+--- a/drivers/thermal/samsung/Kconfig
++++ b/drivers/thermal/samsung/Kconfig
+@@ -10,3 +10,11 @@ config EXYNOS_THERMAL
+ 	  the TMU, reports temperature and handles cooling action if defined.
+ 	  This driver uses the Exynos core thermal APIs and TMU configuration
+ 	  data from the supported SoCs.
++
++config EXYNOS7885_TMU
++	tristate "Exynos7885 TMU temperature sensor driver"
++	depends on THERMAL_OF && HAS_IOMEM
++	depends on ARCH_EXYNOS || COMPILE_TEST
++	help
++	  Polled thermal sensor driver for Samsung Exynos7885 CPU and GPU
++	  TMU blocks using bootloader-initialized calibration.
+diff --git a/drivers/thermal/samsung/Makefile b/drivers/thermal/samsung/Makefile
+index f13940715..4b29ca0d2 100644
+--- a/drivers/thermal/samsung/Makefile
++++ b/drivers/thermal/samsung/Makefile
+@@ -4,3 +4,4 @@
+ #
+ obj-$(CONFIG_EXYNOS_THERMAL)			+= exynos_thermal.o
+ exynos_thermal-y				:= exynos_tmu.o
++obj-$(CONFIG_EXYNOS7885_TMU)			+= exynos7885_tmu.o
+diff --git a/drivers/thermal/samsung/exynos7885_tmu.c b/drivers/thermal/samsung/exynos7885_tmu.c
+new file mode 100644
+index 000000000..c3801015d
+--- /dev/null
++++ b/drivers/thermal/samsung/exynos7885_tmu.c
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Exynos7885 thermal sensors (TMU), temperature only. Register layout and calibration from the vendor driver
++ * (owner kernel drivers/thermal/samsung/exynos_tmu.c: exynos78XX_tmu_initialize, exynos8895_tmu_read,
++ * code_to_temp_with_sensorinfo; sensor config exynos7872-tmu-sensor-conf.dtsi: one point trimming at 25 C,
++ * default offset 50). The bootloader has already enabled the TMU cores, so nothing is configured here and no
++ * interrupts are used: the thermal core polls and acts on the trips in the device tree (critical trip = power off).
++ *
++ * DT: compatible "samsung,exynos7885-tmu", reg = one TMU block (0x10070000 CPU/big+LITTLE, 0x10074000 GPU),
++ * #thermal-sensor-cells = <0>. Sensor 0 of each block.
++ */
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/thermal.h>
++
++#define TMU_TRIMINFO		0x00
++#define TMU_CONTROL		0x20
++#define TMU_CURRENT_TEMP	0x40
++#define TMU_TEMP_MASK		0x1ff
++#define TMU_CALIB_SEL_SHIFT	23
++#define TMU_FIRST_POINT		25
++#define TMU_SECOND_POINT	85
++#define TMU_DEFAULT_OFFSET	50
++#define TMU_MIN_TEMP		(-10)
++#define TMU_MAX_TEMP		125
++
++struct a7_tmu {
++	void __iomem *base;
++	int error1, error2;
++	bool two_point;
++};
++
++static int a7_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
++{
++	struct a7_tmu *t = thermal_zone_device_priv(tz);
++	int code = readl(t->base + TMU_CURRENT_TEMP) & TMU_TEMP_MASK, c;
++
++	if (!t->error1)
++		c = code - TMU_DEFAULT_OFFSET;
++	else if (t->two_point && t->error2 > t->error1)
++		c = (code - t->error1) * (TMU_SECOND_POINT - TMU_FIRST_POINT) / (t->error2 - t->error1) + TMU_FIRST_POINT;
++	else
++		c = code - t->error1 + TMU_FIRST_POINT;
++	*temp = clamp(c, TMU_MIN_TEMP, TMU_MAX_TEMP) * 1000;
++	return 0;
++}
++
++static const struct thermal_zone_device_ops a7_tmu_ops = { .get_temp = a7_tmu_get_temp };
++
++static int a7_tmu_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct thermal_zone_device *tz;
++	struct a7_tmu *t;
++	u32 trim;
++
++	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
++	if (!t)
++		return -ENOMEM;
++	t->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(t->base))
++		return PTR_ERR(t->base);
++	trim = readl(t->base + TMU_TRIMINFO);
++	t->error1 = trim & TMU_TEMP_MASK;
++	t->error2 = (trim >> 9) & TMU_TEMP_MASK;
++	t->two_point = (trim >> TMU_CALIB_SEL_SHIFT) & 1;
++	if (!(readl(t->base + TMU_CONTROL) & 1))
++		dev_warn(dev, "TMU core is not enabled by the bootloader, readings are not valid\n");
++	tz = devm_thermal_of_zone_register(dev, 0, t, &a7_tmu_ops);
++	if (IS_ERR(tz))
++		return dev_err_probe(dev, PTR_ERR(tz), "thermal zone\n");
++	dev_info(dev, "error1 %d error2 %d, %s trimming\n", t->error1, t->error2, t->two_point ? "two point" : "one point");
++	return 0;
++}
++
++static const struct of_device_id a7_tmu_of_match[] = { { .compatible = "samsung,exynos7885-tmu" }, { } };
++MODULE_DEVICE_TABLE(of, a7_tmu_of_match);
++
++static struct platform_driver a7_tmu_driver = {
++	.probe = a7_tmu_probe,
++	.driver = { .name = "a7y18lte-tmu", .of_match_table = a7_tmu_of_match },
++};
++module_platform_driver(a7_tmu_driver);
++
++MODULE_DESCRIPTION("Exynos7885 TMU temperature sensors");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,142 @@
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c	2026-12-05 14:21:13.219781508 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c	2026-12-05 14:21:13.221224582 -0800
+@@ -596,7 +596,10 @@
+ 		ctx->inst_no, buf_addr, strm_size, strm_size);
+ 	writel(strm_size, mfc_regs->d_stream_data_size);
+ 	writel(buf_addr, mfc_regs->d_cpb_buffer_addr);
+-	writel(buf_size->cpb, mfc_regs->d_cpb_buffer_size);
++	/* v11.2 is told the size of the real buffer */
++	writel(mfc_read(dev, S5P_FIMV_MFC_VERSION_REG) == S5P_FIMV_MFC_VERSION_V1120 ?
++	       ALIGN(ctx->dec_src_buf_size, 512) : buf_size->cpb,
++	       mfc_regs->d_cpb_buffer_size);
+ 	writel(start_num_byte, mfc_regs->d_cpb_buffer_offset);
+ 
+ 	mfc_debug_leave();
+@@ -1805,6 +1808,20 @@
+ 	/* sei parse */
+ 	writel(ctx->sei_fp_parse & 0x1, mfc_regs->d_sei_enable);
+ 
++	if (mfc_read(dev, S5P_FIMV_MFC_VERSION_REG) == S5P_FIMV_MFC_VERSION_V1120) {
++		/*
++		 * Stock decode setup: concealment colour, no parallel parsing,
++		 * realloc control, parse everything up to the PPS.
++		 */
++		reg = (0x4 << 8) | (0x2 << 11) | BIT(13) | BIT(15);
++		if (ctx->display_delay_enable)
++			reg |= BIT(3);
++		mfc_write(dev, reg, 0xf0b4);
++		mfc_write(dev, 0x8020000, S5P_FIMV_D_FORCE_PIXEL_VAL_V11);
++		/* SEI: recovery point, content light, mastering display */
++		mfc_write(dev, BIT(2) | BIT(4) | BIT(5), S5P_FIMV_D_SEI_ENABLE_V11);
++	}
++
+ 	writel(ctx->inst_no, mfc_regs->instance_id);
+ 	s5p_mfc_hw_call(dev->mfc_cmds, cmd_host2risc, dev,
+ 			S5P_FIMV_CH_SEQ_HEADER_V6, NULL);
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_cmd_v6.c	2026-12-05 14:21:13.219909076 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_cmd_v6.c	2026-12-05 14:21:13.220673148 -0800
+@@ -21,6 +21,12 @@
+ 	/* Reset RISC2HOST command */
+ 	mfc_write(dev, 0x0, S5P_FIMV_RISC2HOST_CMD_V6);
+ 
++	if (mfc_read(dev, S5P_FIMV_MFC_VERSION_REG) == S5P_FIMV_MFC_VERSION_V1120) {
++		/* initialise and start the host-to-firmware interrupt counter */
++		mfc_write(dev, 0x2, S5P_FIMV_H2R_INT_COUNTER_CTRL_V11);
++		mfc_write(dev, 0x1, S5P_FIMV_H2R_INT_COUNTER_CTRL_V11);
++	}
++
+ 	/* Issue the command */
+ 	mfc_write(dev, cmd, S5P_FIMV_HOST2RISC_CMD_V6);
+ 	mfc_write(dev, 0x1, S5P_FIMV_HOST2RISC_INT_V6);
+@@ -117,6 +123,10 @@
+ 	mfc_write(dev, ctx->ctx.size, S5P_FIMV_CONTEXT_MEM_SIZE_V6);
+ 	mfc_write(dev, 0, S5P_FIMV_D_CRC_CTRL_V6); /* no crc */
+ 
++	if (mfc_read(dev, S5P_FIMV_MFC_VERSION_REG) == S5P_FIMV_MFC_VERSION_V1120 &&
++	    codec_type < S5P_FIMV_CODEC_H264_ENC_V6)
++		mfc_write(dev, 0, S5P_FIMV_D_CRC_CTRL_V11);
++
+ 	return s5p_mfc_cmd_host2risc_v6(dev, S5P_FIMV_H2R_CMD_OPEN_INSTANCE_V6);
+ }
+ 
+--- a/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v10.h	2026-12-05 14:21:13.220023165 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v10.h	2026-12-05 14:21:13.220464800 -0800
+@@ -16,6 +16,14 @@
+ 
+ /* MFCv10 register definitions*/
+ #define S5P_FIMV_MFC_CLOCK_OFF_V10			0x7120
++
++/* v11.2 (Exynos7885), values from the stock driver */
++#define S5P_FIMV_MFC_VERSION_REG		0xf028
++#define S5P_FIMV_MFC_VERSION_V1120		0x1120
++#define S5P_FIMV_H2R_INT_COUNTER_CTRL_V11	0x0024
++#define S5P_FIMV_D_CRC_CTRL_V11			0xf0b0
++#define S5P_FIMV_D_SEI_ENABLE_V11		0xf0c4
++#define S5P_FIMV_D_FORCE_PIXEL_VAL_V11		0xf0c8
+ #define S5P_FIMV_MFC_STATE_V10				0x7124
+ #define S5P_FIMV_D_STATIC_BUFFER_ADDR_V10		0xF570
+ #define S5P_FIMV_D_STATIC_BUFFER_SIZE_V10		0xF574
+@@ -44,7 +52,7 @@
+ /* MFCv10 Context buffer sizes */
+ #define MFC_CTX_BUF_SIZE_V10		(30 * SZ_1K)
+ #define MFC_H264_DEC_CTX_BUF_SIZE_V10	(2 * SZ_1M)
+-#define MFC_OTHER_DEC_CTX_BUF_SIZE_V10	(20 * SZ_1K)
++#define MFC_OTHER_DEC_CTX_BUF_SIZE_V10	(30 * SZ_1K)
+ #define MFC_H264_ENC_CTX_BUF_SIZE_V10	(100 * SZ_1K)
+ #define MFC_HEVC_ENC_CTX_BUF_SIZE_V10	(30 * SZ_1K)
+ #define MFC_OTHER_ENC_CTX_BUF_SIZE_V10  (15 * SZ_1K)
+--- a/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c	2026-12-05 14:21:13.225216257 -0800
++++ b/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c	2026-12-05 14:21:13.225865730 -0800
+@@ -545,8 +545,16 @@
+ 		else
+ 			ctx->state = MFCINST_HEAD_PARSED;
+ 
+-		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
+-			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) &&
++		bool v11 = mfc_read(dev, 0xf028) == 0x1120;
++
++		if (v11 && ctx->codec_mode != S5P_MFC_CODEC_H264_DEC &&
++		    ctx->codec_mode != S5P_MFC_CODEC_H264_MVC_DEC &&
++		    ctx->codec_mode != S5P_MFC_CODEC_HEVC_DEC) {
++			/* the header buffer is also the first frame */
++			ctx->head_processed = 0;
++		} else if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
++			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC ||
++			(v11 && ctx->codec_mode == S5P_MFC_CODEC_HEVC_DEC)) &&
+ 				!list_empty(&ctx->src_queue)) {
+ 			struct s5p_mfc_buf *src_buf;
+ 
+@@ -1219,6 +1227,7 @@
+ {
+ 	struct device *dev = &mfc_dev->plat_dev->dev;
+ 	unsigned long mem_size = SZ_4M;
++	dma_addr_t pad = DMA_MAPPING_ERROR;
+ 
+ 	if (IS_ENABLED(CONFIG_DMA_CMA) || exynos_is_iommu_available(dev))
+ 		mem_size = SZ_8M;
+@@ -1230,8 +1239,25 @@
+ 	if (!mfc_dev->mem_bitmap)
+ 		return -ENOMEM;
+ 
++	/*
++	 * v11.2 firmware only takes buffers above its own base, and the IOVA
++	 * allocator hands out addresses from the top down. Hold the top 256 MiB
++	 * of addresses (a mapping only, never accessed, no memory) while the
++	 * firmware block is allocated, so that later buffers land above it.
++	 */
++	if (mfc_dev->variant->version == MFC_VERSION_V10 &&
++	    exynos_is_iommu_available(dev))
++		pad = dma_map_resource(dev, 0x10000000, SZ_256M, DMA_TO_DEVICE,
++				       DMA_ATTR_SKIP_CPU_SYNC);
+ 	mfc_dev->mem_virt = dma_alloc_coherent(dev, mem_size,
+ 					       &mfc_dev->mem_base, GFP_KERNEL);
++	if (pad != DMA_MAPPING_ERROR) {
++		if (dma_mapping_error(dev, pad))
++			dev_warn(dev, "could not hold the address window above the firmware");
++		else
++			dma_unmap_resource(dev, pad, SZ_256M, DMA_TO_DEVICE,
++					   DMA_ATTR_SKIP_CPU_SYNC);
++	}
+ 	if (!mfc_dev->mem_virt) {
+ 		bitmap_free(mfc_dev->mem_bitmap);
+ 		dev_err(dev, "failed to preallocate %ld MiB for the firmware and context buffers\n",

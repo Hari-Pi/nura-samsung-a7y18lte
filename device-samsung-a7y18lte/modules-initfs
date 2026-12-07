@@ -1,0 +1,1 @@
+# Storage, USB gadget, and MUIC are built-in to keep stage-1 initramfs small.

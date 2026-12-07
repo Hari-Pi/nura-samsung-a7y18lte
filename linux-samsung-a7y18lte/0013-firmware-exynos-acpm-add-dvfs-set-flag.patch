@@ -1,0 +1,71 @@
+From: Harikaran Chettiyar <71986052+Hari-Pi@users.noreply.github.com>
+Subject: [PATCH] firmware: exynos-acpm: add DVFS set_flag
+
+---
+diff --git a/drivers/firmware/samsung/exynos-acpm-dvfs.c b/drivers/firmware/samsung/exynos-acpm-dvfs.c
+index 7266312ef..12ffdd8ec 100644
+--- a/drivers/firmware/samsung/exynos-acpm-dvfs.c
++++ b/drivers/firmware/samsung/exynos-acpm-dvfs.c
+@@ -20,6 +20,7 @@
+ 
+ #define ACPM_DVFS_FREQ_REQ		0
+ #define ACPM_DVFS_FREQ_GET		1
++#define ACPM_DVFS_SET_FLAG		6
+ 
+ static void acpm_dvfs_init_set_rate_cmd(u32 cmd[4], unsigned int clk_id,
+ 					unsigned long rate)
+@@ -66,3 +67,17 @@ unsigned long acpm_dvfs_get_rate(struct acpm_handle *handle,
+ 
+ 	return xfer.rxd[1] * HZ_PER_KHZ;
+ }
++
++int acpm_dvfs_set_flag(struct acpm_handle *handle,
++		       unsigned int acpm_chan_id, unsigned int id, u32 val)
++{
++	struct acpm_xfer xfer = {0};
++	u32 cmd[4] = {0};
++
++	cmd[0] = FIELD_PREP(ACPM_DVFS_ID, id);
++	cmd[1] = val;
++	cmd[2] = FIELD_PREP(ACPM_DVFS_REQ_TYPE, ACPM_DVFS_SET_FLAG);
++	acpm_set_xfer(&xfer, cmd, ARRAY_SIZE(cmd), acpm_chan_id, true);
++
++	return acpm_do_xfer(handle, &xfer);
++}
+diff --git a/drivers/firmware/samsung/exynos-acpm-dvfs.h b/drivers/firmware/samsung/exynos-acpm-dvfs.h
+index b37b15426..333ac07ef 100644
+--- a/drivers/firmware/samsung/exynos-acpm-dvfs.h
++++ b/drivers/firmware/samsung/exynos-acpm-dvfs.h
+@@ -18,4 +18,7 @@ unsigned long acpm_dvfs_get_rate(struct acpm_handle *handle,
+ 				 unsigned int acpm_chan_id,
+ 				 unsigned int clk_id);
+ 
++int acpm_dvfs_set_flag(struct acpm_handle *handle,
++		       unsigned int acpm_chan_id, unsigned int id, u32 val);
++
+ #endif /* __EXYNOS_ACPM_DVFS_H__ */
+diff --git a/drivers/firmware/samsung/exynos-acpm.c b/drivers/firmware/samsung/exynos-acpm.c
+index ed4141516..8635c1fc3 100644
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -677,6 +677,7 @@ static const struct acpm_ops exynos_acpm_driver_ops = {
+ 	.dvfs = {
+ 		.set_rate = acpm_dvfs_set_rate,
+ 		.get_rate = acpm_dvfs_get_rate,
++		.set_flag = acpm_dvfs_set_flag,
+ 	},
+ 
+ 	.pmic = {
+diff --git a/include/linux/firmware/samsung/exynos-acpm-protocol.h b/include/linux/firmware/samsung/exynos-acpm-protocol.h
+index c6b35c0ff..cb37fb7ac 100644
+--- a/include/linux/firmware/samsung/exynos-acpm-protocol.h
++++ b/include/linux/firmware/samsung/exynos-acpm-protocol.h
+@@ -19,6 +19,8 @@ struct acpm_dvfs_ops {
+ 	unsigned long (*get_rate)(struct acpm_handle *handle,
+ 				  unsigned int acpm_chan_id,
+ 				  unsigned int clk_id);
++	int (*set_flag)(struct acpm_handle *handle, unsigned int acpm_chan_id,
++			unsigned int id, u32 val);
+ };
+ 
+ struct acpm_pmic_ops {
