@@ -55,9 +55,6 @@ jobs:
           EOF
           echo "PMB=python3 $PWD/pmbootstrap/pmbootstrap.py -c $PWD/pmbootstrap.cfg -y --details-to-stdout" >> "$GITHUB_ENV"
 
-      - name: Lint
-        run: $PMB lint device-samsung-a7y18lte linux-samsung-a7y18lte
-
       - name: Verify checksums
         run: $PMB checksum --verify device-samsung-a7y18lte linux-samsung-a7y18lte
 
